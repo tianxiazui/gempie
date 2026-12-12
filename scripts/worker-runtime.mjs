@@ -1,0 +1,869 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import net from 'node:net';
+import crypto from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import {
+  CLAUDE_MODEL_RE,
+  appendJsonLine,
+  buildWinCmdSpawn,
+  enforceLunaMaxEffort,
+  ensureDir,
+  findMagpieExe,
+  getHarnessPaths,
+  isExistingFile,
+  isLunaModel,
+  matchesAnyPath,
+  normalizeDirKey,
+  normalizeRelPath,
+  parseCodexAgentToml,
+  parseTomlTable,
+  readJsonSafe,
+  readMagpieLibrarySubagentModels,
+  readMagpieProviderModels,
+  readUtf8,
+  resolveConcurrencyConfig,
+  resolveMagpieLibraryJsonPath,
+  resolveMagpieProvidersJsonPath,
+  writeUtf8,
+} from './harness-lib.mjs';
+
+const { CONTROL_ROOT, RUNTIME_DIR, LOGS_DIR, TELEMETRY_LOG_PATH } = getHarnessPaths();
+const PROBE_CACHE_PATH = path.join(RUNTIME_DIR, '.probe-cache.json');
+const SLIM_CONFIG_PATH = path.join(RUNTIME_DIR, 'harness-slim.config.toml');
+const PROBE_TTL_MS = 10 * 60 * 1000;
+const USAGE_FIELDS = ['input_tokens', 'uncached_input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens'];
+const TOOL_ITEM_TYPES = new Set(['command_execution', 'mcp_tool_call', 'file_change', 'web_search', 'collab_tool_call', 'SpawnAgent']);
+const SECRET_RE = /(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\bsk-[A-Za-z0-9]{20,}\b|\bghp_[A-Za-z0-9]{24,}\b|\bAIza[0-9A-Za-z_-]{30,}\b)/;
+const pathLookupCache = new Map();
+const execProbeCache = new Map();
+
+export function findPathExecutable(cmdName, { noCache = false } = {}) {
+  if (!noCache && pathLookupCache.has(cmdName)) return pathLookupCache.get(cmdName);
+  const pathEnv = process.env.PATH || '';
+  const dirs = pathEnv.split(path.delimiter).map((d) => d.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean);
+  const exts = process.platform === 'win32' ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';') : [''];
+  let found = null;
+  outer: for (const dir of dirs) {
+    for (const ext of exts) {
+      for (const s of ext ? [ext.toLowerCase(), ext] : ['']) {
+        const candidate = path.join(dir, cmdName + s);
+        if (isExistingFile(candidate)) { found = candidate; break outer; }
+      }
+    }
+  }
+  pathLookupCache.set(cmdName, found);
+  return found;
+}
+
+export const hasRipgrepInstalled = ({ noCache = false } = {}) => Boolean(findPathExecutable('rg', { noCache }));
+
+export function probeMagpieCodex({ noCache = false } = {}) {
+  const empty = { detected: false, magpie_bin: null, codex_home: null, agents_dir: null, sessions_dir: null, data_dir: null, source: 'none' };
+  const envHome = process.env.CODEX_HOME?.trim();
+  if (envHome) {
+    const abs = path.resolve(envHome);
+    return { ...empty, codex_home: abs, agents_dir: path.join(abs, 'agents'), sessions_dir: path.join(abs, 'sessions'), source: 'env:CODEX_HOME' };
+  }
+  const cacheKey = process.env.MAGPIE_BIN || 'default';
+  if (!noCache && !process.env.GEMPIE_NO_PROBE_CACHE) {
+    const cache = readJsonSafe(PROBE_CACHE_PATH, null);
+    if (cache?.magpie?.[cacheKey] && Date.now() - cache.magpie[cacheKey].ts < PROBE_TTL_MS) return cache.magpie[cacheKey].data;
+  }
+  const magpieExe = findMagpieExe();
+  let codexHome = path.join(os.homedir(), '.codex');
+  let detected = false;
+  if (magpieExe) {
+    try {
+      const out = execFileSync(magpieExe, ['codex'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, windowsHide: true });
+      const m = out.match(/codex[_\s-]*home\s*[:=]\s*(.+)/i);
+      if (m?.[1]) codexHome = path.resolve(m[1].trim());
+      detected = true;
+    } catch {}
+  }
+  if (!detected && fs.existsSync(path.join(os.homedir(), '.config', 'magpie', 'gateway.json'))) detected = true;
+  const result = {
+    detected,
+    magpie_bin: magpieExe,
+    codex_home: codexHome,
+    agents_dir: path.join(codexHome, 'agents'),
+    sessions_dir: path.join(codexHome, 'sessions'),
+    data_dir: process.env.MAGPIE_DATA_DIR?.trim() || path.join(os.homedir(), '.config', 'magpie'),
+    source: detected ? 'magpie' : 'default',
+  };
+  if (noCache || process.env.GEMPIE_NO_PROBE_CACHE) return result;
+  try {
+    const cache = readJsonSafe(PROBE_CACHE_PATH, {}) || {};
+    cache.magpie ??= {}; cache.magpie[cacheKey] = { ts: Date.now(), data: result };
+    writeUtf8(PROBE_CACHE_PATH, JSON.stringify(cache, null, 2));
+  } catch {}
+  return result;
+}
+
+export function findCodexBinary({ explicitBin = '', noCache = false } = {}) {
+  const override = explicitBin || process.env.CODEX_BIN || '';
+  if (override) {
+    const resolved = path.resolve(override);
+    if (isExistingFile(resolved)) return { bin: resolved, version: 'override', is_override: true };
+  }
+  const cacheKey = 'codex';
+  if (!noCache && !process.env.GEMPIE_NO_PROBE_CACHE) {
+    const cache = readJsonSafe(PROBE_CACHE_PATH, null);
+    if (cache?.codex?.[cacheKey] && Date.now() - cache.codex[cacheKey].ts < PROBE_TTL_MS && isExistingFile(cache.codex[cacheKey].bin)) {
+      return { bin: cache.codex[cacheKey].bin, version: cache.codex[cacheKey].version, is_override: false };
+    }
+  }
+  let bin = findPathExecutable('codex', { noCache });
+  if (!bin && process.platform === 'win32') {
+    const codexCfgPath = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
+    if (isExistingFile(codexCfgPath)) {
+      const cliPath = parseTomlTable(readUtf8(codexCfgPath)).getField('mcp_servers', 'node_repl', 'env', 'CODEX_CLI_PATH').trim();
+      if (cliPath && isExistingFile(cliPath)) bin = cliPath;
+    }
+    if (!bin) {
+      try {
+        const loc = execFileSync('powershell.exe', ['-NoProfile', '-Command', '(Get-AppxPackage OpenAI.Codex | Select-Object -First 1 -ExpandProperty InstallLocation)'], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, windowsHide: true,
+        }).trim();
+        if (loc) {
+          const cand = path.join(loc, 'app', 'resources', 'codex.exe');
+          if (isExistingFile(cand)) bin = cand;
+        }
+      } catch {}
+    }
+    if (!bin) {
+      const appsDir = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), '..', 'Program Files', 'WindowsApps');
+      for (const root of ['C:\\Program Files\\WindowsApps', appsDir]) {
+        try {
+          const dirs = fs.readdirSync(root).filter((d) => /^OpenAI\.Codex_/i.test(d)).sort().reverse();
+          for (const d of dirs) {
+            const cand = path.join(root, d, 'app', 'resources', 'codex.exe');
+            if (isExistingFile(cand)) { bin = cand; break; }
+          }
+          if (bin) break;
+        } catch {}
+      }
+    }
+  }
+  let version = 'unknown';
+  if (bin) {
+    try {
+      const spec = buildWinCmdSpawn(bin, ['--version']);
+      const r = spawnSync(spec.cmd, spec.args, { encoding: 'utf8', timeout: 5000, windowsHide: true });
+      if (r.status === 0 && r.stdout) version = r.stdout.trim().split(/\r?\n/)[0];
+    } catch {}
+    if (noCache || process.env.GEMPIE_NO_PROBE_CACHE) return { bin, version, is_override: false };
+    try {
+      const cache = readJsonSafe(PROBE_CACHE_PATH, {}) || {};
+      cache.codex ??= {}; cache.codex[cacheKey] = { ts: Date.now(), bin, version };
+      writeUtf8(PROBE_CACHE_PATH, JSON.stringify(cache, null, 2));
+    } catch {}
+  }
+  return { bin, version, is_override: false };
+}
+
+export function loadCatalogModelSlugs(codexHome) {
+  const slugs = new Set();
+  const catPath = path.join(codexHome, 'magpie-desktop-models.json');
+  const data = readJsonSafe(catPath, null);
+  const list = Array.isArray(data) ? data : Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
+  for (const m of list) {
+    const slug = String(m?.slug || m?.id || '').trim();
+    if (slug) slugs.add(slug);
+  }
+  return slugs;
+}
+
+export function loadMagpieAgentPresets(codexHome, catalogSlugs = new Set()) {
+  const agentsDir = path.join(codexHome, 'agents');
+  const libModels = readMagpieLibrarySubagentModels(resolveMagpieLibraryJsonPath({ codexHome }));
+  const providerModels = readMagpieProviderModels(resolveMagpieProvidersJsonPath({ codexHome }));
+  if (!fs.existsSync(agentsDir)) return [];
+  const files = fs.readdirSync(agentsDir).filter((f) => f.endsWith('.toml') || f.endsWith('.md')).sort();
+  const byName = new Map();
+  for (const file of files) {
+    const name = file.replace(/\.(?:toml|md)$/, '');
+    const ext = path.extname(file);
+    const full = path.join(agentsDir, file);
+    if (byName.has(name) && ext !== '.toml') continue;
+    let model = '', devInstr = '', sandboxMode = '', modelConflict = false, tomlError = null;
+    try {
+      const text = readUtf8(full);
+      if (ext === '.toml') {
+        const parsed = parseCodexAgentToml(text);
+        modelConflict = parsed.modelConflict;
+        model = parsed.getField('model').trim();
+        devInstr = parsed.getField('developer_instructions');
+        sandboxMode = parsed.getField('sandbox_mode').trim();
+      } else {
+        const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+        if (m) {
+          for (const l of m[1].split(/\r?\n/)) {
+            const idx = l.indexOf(':');
+            if (idx > 0 && l.slice(0, idx).trim() === 'model') model = l.slice(idx + 1).trim();
+          }
+          devInstr = m[2].trim();
+        } else devInstr = text.trim();
+      }
+    } catch (e) { tomlError = e.message; }
+    const libEntry = libModels.get(name.toLowerCase());
+    const effectiveModel = model || libEntry?.model || '';
+    const modelSource = model ? 'toml' : libEntry?.model ? 'magpie-library' : 'inherit';
+    const warnings = [];
+    if (tomlError) warnings.push(`TOML 解析失败: ${tomlError}`);
+    if (modelConflict) warnings.push('顶层 model 键冲突');
+    if (effectiveModel && CLAUDE_MODEL_RE.test(effectiveModel)) warnings.push(`禁止绑定 Claude 模型: ${effectiveModel}`);
+    if (effectiveModel && catalogSlugs.size > 0 && !catalogSlugs.has(effectiveModel) && !providerModels.enabled.has(effectiveModel)) {
+      warnings.push(`模型未在目录中注册: ${effectiveModel}`);
+    }
+    byName.set(name, {
+      name, file: full, ext, model: effectiveModel, model_source: modelSource,
+      developer_instructions: devInstr, sandbox_mode: sandboxMode || null,
+      healthy: warnings.length === 0, warnings,
+    });
+  }
+  return Array.from(byName.values());
+}
+
+export function resolveAgentPreset(agentName, codexHome, allPresets = null, failFn = null) {
+  const presets = allPresets || loadMagpieAgentPresets(codexHome, loadCatalogModelSlugs(codexHome));
+  const hit = presets.find((p) => p.name.toLowerCase() === String(agentName || '').trim().toLowerCase());
+  if (!hit && failFn) failFn('UNKNOWN_AGENT_PRESET', `未找到 Magpie 预设子代理: ${agentName}`, { available: presets.map((p) => p.name) }, 2);
+  return hit || null;
+}
+
+export function resolveEffectiveWorkerConfig({
+  modelOverride = '',
+  effortOverride = '',
+  subagentEffortOverride = '',
+  serviceTierOverride = '',
+  sandbox = 'workspace-write',
+  codexHome = '',
+  configDefaultModel = '',
+  configDefaultEffort = 'medium',
+  configSubagentEffort = 'medium',
+  agentPreset = null,
+  isJudge = false,
+  fastJudge = false,
+} = {}) {
+  const rawModel = String(modelOverride || agentPreset?.model || configDefaultModel || '').trim();
+  const effectiveModel = rawModel || 'inherit';
+  const lunaForcedMax = isLunaModel(effectiveModel);
+  const presetRoleDefaultEffort = (isJudge && !fastJudge) || agentPreset?.name === 'system-architect' ? 'high' : 'medium';
+  const rawEffort = effortOverride === 'inherit' ? configDefaultEffort : (effortOverride || presetRoleDefaultEffort);
+  const effectiveEffort = enforceLunaMaxEffort(effectiveModel, rawEffort);
+  const rawSubEffort = subagentEffortOverride === 'inherit' ? configSubagentEffort : (subagentEffortOverride || 'medium');
+  const effectiveSubagentEffort = enforceLunaMaxEffort(effectiveModel, rawSubEffort);
+  const configuredServiceTier = serviceTierOverride || (lunaForcedMax ? 'priority' : '');
+  const sandboxLockedByAgent = Boolean(agentPreset?.sandbox_mode && agentPreset.sandbox_mode === 'read-only');
+  const logicalSandbox = sandboxLockedByAgent ? 'read-only' : sandbox;
+  return {
+    effectiveModel,
+    modelForCli: rawModel,
+    effectiveEffort,
+    effortForCli: effectiveEffort,
+    effectiveSubagentEffort,
+    subagentEffortForCli: effectiveSubagentEffort,
+    configuredServiceTier,
+    serviceTierForCli: configuredServiceTier,
+    lunaForcedMax,
+    logicalSandbox,
+    sandbox: logicalSandbox,
+    sandboxLockedByAgent,
+  };
+}
+
+export function detectWindowsSandboxMode(codexHome) {
+  if (process.platform !== 'win32') return { platform: process.platform, mode: 'none', elevated_hang_risk: false };
+  const env = String(process.env.HARNESS_WINDOWS_ELEVATED_SANDBOX || '').trim().toLowerCase();
+  if (['1', 'true', 'elevated'].includes(env)) return { platform: 'win32', mode: 'elevated', elevated_hang_risk: true, source: 'env' };
+  if (['0', 'false', 'none'].includes(env)) return { platform: 'win32', mode: 'unelevated', elevated_hang_risk: false, source: 'env' };
+  const cfgPath = path.join(codexHome, 'config.toml');
+  const mode = isExistingFile(cfgPath) ? parseTomlTable(readUtf8(cfgPath)).getField('windows', 'sandbox').trim() || 'default' : 'default';
+  return { platform: 'win32', mode, elevated_hang_risk: mode === 'elevated' };
+}
+
+export function parseJudgeEvidence(text) {
+  const src = String(text || '');
+  const m = src.match(/(?:独立裁判结论|裁判结论)\s*[:：]\s*[\*`]*\s*(PASS|IMPL_FIX|ARCH_MISMATCH|EVIDENCE_ONLY)\b/i);
+  const decision = m ? m[1].toUpperCase() : null;
+  const scores = [
+    /(?:需求贴合与\s*Scope\s*纯净度|Correctness\s*&\s*Scope\s*Purity)[^\r\n]{0,120}?(\d+)\s*\/\s*5/i,
+    /(?:边界与异常完备性|Anti-Defensiveness\s*&\s*Edge\s*Cases)[^\r\n]{0,120}?(\d+)\s*\/\s*5/i,
+    /(?:架构契约一致性|Architecture\s*&\s*Contract\s*Consistency)[^\r\n]{0,120}?(\d+)\s*\/\s*5/i,
+    /(?:可运行证据完整度(?:与视觉\/UX表现)?|Verification\s*&\s*Visual\/UX\s*Polish)[^\r\n]{0,120}?(\d+)\s*\/\s*5/i,
+  ].map((re) => { const x = src.match(re); return x ? Number.parseInt(x[1], 10) : null; });
+  return { decision, scores, passed: decision === 'PASS' && scores.every((s) => Number.isInteger(s) && s >= 4) };
+}
+
+function addUsage(target, usage) {
+  const input = Number.isFinite(usage?.input_tokens) ? usage.input_tokens : 0;
+  const cached = Number.isFinite(usage?.cached_input_tokens) ? usage.cached_input_tokens : (Number.isFinite(usage?.input_tokens_details?.cached_tokens) ? usage.input_tokens_details.cached_tokens : 0);
+  const reasoning = Number.isFinite(usage?.reasoning_output_tokens) ? usage.reasoning_output_tokens : (Number.isFinite(usage?.output_tokens_details?.reasoning_tokens) ? usage.output_tokens_details.reasoning_tokens : 0);
+  const normalized = {
+    input_tokens: input,
+    uncached_input_tokens: Number.isFinite(usage?.uncached_input_tokens) ? usage.uncached_input_tokens : Math.max(0, input - cached),
+    cached_input_tokens: cached,
+    cache_write_input_tokens: Number.isFinite(usage?.cache_write_input_tokens) ? usage.cache_write_input_tokens : 0,
+    output_tokens: Number.isFinite(usage?.output_tokens) ? usage.output_tokens : 0,
+    reasoning_output_tokens: reasoning,
+  };
+  for (const f of USAGE_FIELDS) target[f] = (target[f] || 0) + normalized[f];
+  target.total_tokens = target.input_tokens + target.output_tokens;
+  return target;
+}
+
+export function measureTelemetry(usage, requests, rateDurationMs, wallDurationMs = rateDurationMs) {
+  const { input_tokens, cached_input_tokens, output_tokens } = usage;
+  return {
+    requests,
+    usage,
+    rate_duration_ms: rateDurationMs,
+    cache_hit_pct: input_tokens > 0 ? Number(((cached_input_tokens / input_tokens) * 100).toFixed(1)) : null,
+    output_tokens_per_sec: rateDurationMs > 0 && output_tokens > 0 ? Number((output_tokens / (rateDurationMs / 1000)).toFixed(1)) : null,
+    requests_per_min: wallDurationMs > 0 && requests > 0 ? Number((requests / (wallDurationMs / 60000)).toFixed(1)) : null,
+  };
+}
+
+export function recordWorkerTelemetry(entry, telemetryPath = TELEMETRY_LOG_PATH) {
+  try {
+    appendJsonLine(telemetryPath, {
+      timestamp: new Date().toISOString(),
+      ...entry,
+      telemetry_source: entry.channel === 'http' ? 'magpie-direct' : 'codex-cli',
+    });
+  } catch {}
+}
+
+// ============================================================================
+// 通道 A：Direct Magpie Responses API 协程引擎 + 进程内受控工具与 CAS 落盘
+// ============================================================================
+
+function safeResolveInWorkspace(workDir, relPath) {
+  const root = path.resolve(workDir);
+  const abs = path.resolve(root, String(relPath || ''));
+  const rel = path.relative(root, abs);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`路径越界: ${relPath}`);
+  }
+  return { abs, rel: normalizeRelPath(rel) };
+}
+
+function executeInProcessReadTool(name, args, workDir) {
+  if (name === 'list_files') {
+    const dirInfo = safeResolveInWorkspace(workDir, args?.dir || '.');
+    const max = Math.min(200, Math.max(1, Number(args?.limit) || 100));
+    const files = [];
+    const stack = [dirInfo.abs];
+    while (stack.length && files.length < max) {
+      const cur = stack.pop();
+      let entries;
+      try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        if (files.length >= max) break;
+        if (['.git', 'node_modules', 'dist', 'build'].includes(e.name)) continue;
+        const p = path.join(cur, e.name);
+        if (e.isDirectory()) stack.push(p);
+        else if (e.isFile()) files.push(normalizeRelPath(path.relative(workDir, p)));
+      }
+    }
+    return JSON.stringify({ files });
+  }
+  if (name === 'read_range') {
+    const { abs } = safeResolveInWorkspace(workDir, args?.path);
+    if (!isExistingFile(abs)) return JSON.stringify({ error: `文件不存在: ${args?.path}` });
+    const lines = readUtf8(abs).split(/\r?\n/);
+    const start = Math.max(1, Number(args?.start_line) || 1);
+    const end = Math.min(lines.length, Number(args?.end_line) || Math.min(lines.length, start + 199));
+    return JSON.stringify({ path: args?.path, total_lines: lines.length, start_line: start, end_line: end, content: lines.slice(start - 1, end).join('\n') });
+  }
+  if (name === 'search_text') {
+    const dirInfo = safeResolveInWorkspace(workDir, args?.dir || '.');
+    const q = String(args?.query || '').trim();
+    if (!q) return JSON.stringify({ error: 'query 不能为空' });
+    const hits = [];
+    const stack = [dirInfo.abs];
+    while (stack.length && hits.length < 40) {
+      const cur = stack.pop();
+      let entries;
+      try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        if (hits.length >= 40) break;
+        if (['.git', 'node_modules', 'dist', 'build'].includes(e.name)) continue;
+        const p = path.join(cur, e.name);
+        if (e.isDirectory()) stack.push(p);
+        else if (e.isFile()) {
+          try {
+            const s = fs.statSync(p);
+            if (s.size > 256 * 1024) continue;
+            const lines = readUtf8(p).split(/\r?\n/);
+            for (let i = 0; i < lines.length && hits.length < 40; i++) {
+              if (lines[i].includes(q)) hits.push({ file: normalizeRelPath(path.relative(workDir, p)), line: i + 1, text: lines[i].slice(0, 160) });
+            }
+          } catch {}
+        }
+      }
+    }
+    return JSON.stringify({ matches: hits });
+  }
+  return JSON.stringify({ error: `未知工具: ${name}` });
+}
+
+const READONLY_HTTP_TOOLS = [
+  {
+    type: 'function',
+    name: 'list_files',
+    description: 'List files inside the workspace.',
+    parameters: { type: 'object', properties: { dir: { type: 'string' }, limit: { type: 'integer' } }, additionalProperties: false },
+  },
+  {
+    type: 'function',
+    name: 'read_range',
+    description: 'Read a line range from a file in the workspace.',
+    parameters: { type: 'object', properties: { path: { type: 'string' }, start_line: { type: 'integer' }, end_line: { type: 'integer' } }, required: ['path'], additionalProperties: false },
+  },
+  {
+    type: 'function',
+    name: 'search_text',
+    description: 'Search literal text inside workspace files.',
+    parameters: { type: 'object', properties: { query: { type: 'string' }, dir: { type: 'string' } }, required: ['query'], additionalProperties: false },
+  },
+];
+
+function extractResponseText(resp) {
+  if (typeof resp?.output_text === 'string' && resp.output_text) return resp.output_text;
+  const parts = [];
+  for (const item of resp?.output || []) {
+    if (item?.type === 'message' && Array.isArray(item.content)) {
+      for (const c of item.content) if (typeof c?.text === 'string') parts.push(c.text);
+    }
+  }
+  return parts.join('\n').trim();
+}
+
+export function applyStructuredEdits(workDir, edits, allowedScope = []) {
+  const targets = new Set();
+  const changes = edits.map((edit) => {
+    const { abs, rel } = safeResolveInWorkspace(workDir, edit.path);
+    const key = normalizeDirKey(abs);
+    if (!rel || typeof edit.content !== 'string' || targets.has(key)) throw new Error(`HTTP 补丁路径重复或内容无效: ${rel}`);
+    targets.add(key);
+    if (allowedScope.length && !matchesAnyPath(rel, allowedScope)) throw new Error(`HTTP 补丁越界: ${rel} 不在允许 Scope 内`);
+    const nextText = edit.content;
+    if (SECRET_RE.test(nextText)) throw new Error(`红线拦截: ${rel} 疑似包含硬编码密钥`);
+    const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error(`HTTP 补丁目标不是普通文件: ${rel}`);
+    const previous = stat ? fs.readFileSync(abs) : null;
+    const digest = previous ? crypto.createHash('sha256').update(previous).digest('hex') : '';
+    if (edit.expected_sha256 !== undefined && digest !== edit.expected_sha256) {
+      throw new Error(`CAS_CONFLICT: ${rel} 已被其他并发写入修改`);
+    }
+    const temporary = `${abs}.${crypto.randomUUID()}`;
+    return { abs, rel, previous, nextText, mode: stat?.mode, temporary, backup: `${temporary}.bak` };
+  });
+  const committed = [];
+  try {
+    for (const change of changes) {
+      ensureDir(path.dirname(change.abs));
+      fs.writeFileSync(change.temporary, change.nextText, { flag: 'wx', mode: change.mode });
+    }
+    for (const change of changes) {
+      if (change.previous) {
+        fs.linkSync(change.abs, change.backup);
+        if (!fs.readFileSync(change.backup).equals(change.previous)) throw new Error(`CAS_CONFLICT: ${change.rel}`);
+        fs.renameSync(change.temporary, change.abs);
+      } else {
+        fs.linkSync(change.temporary, change.abs);
+      }
+      committed.push(change);
+    }
+  } catch (error) {
+    const failures = [error];
+    for (const change of committed.reverse()) {
+      try {
+        if (change.previous) fs.renameSync(change.backup, change.abs);
+        else fs.unlinkSync(change.abs);
+      } catch (rollbackError) {
+        change.keepBackup = true;
+        failures.push(rollbackError);
+      }
+    }
+    if (failures.length > 1) throw new AggregateError(failures, `补丁回滚失败，已保留备份: ${failures.map((item) => item.message).join(' / ')}`);
+    throw error;
+  } finally {
+    for (const change of changes) {
+      fs.rmSync(change.temporary, { force: true });
+      if (!change.keepBackup) fs.rmSync(change.backup, { force: true });
+    }
+  }
+  return changes.map((change) => change.rel);
+}
+
+export async function runDirectHttpWorker({
+  gatewayUrl,
+  model,
+  effort,
+  serviceTier = '',
+  instructions = '',
+  input,
+  workDir,
+  summaryFile,
+  runLogFile,
+  sandbox = 'read-only',
+  enableTools = true,
+  allowedScope = [],
+  timeoutSec = 900,
+  maxTurns = 8,
+  onRetry = null,
+}) {
+  const startedAt = Date.now();
+  const enforcedEffort = enforceLunaMaxEffort(model, effort);
+  const url = `${gatewayUrl.replace(/\/+$/, '')}/v1/responses`;
+  const usage = addUsage({});
+  let requests = 0;
+  let rateDurationMs = 0;
+  let retries429 = 0;
+  let convInput = input;
+  let previousResponseId = '';
+  let finalText = '';
+  let lastError = null;
+  let finalStatus = 200;
+
+  ensureDir(path.dirname(runLogFile));
+  const writeLog = (line) => fs.appendFileSync(runLogFile, `${line}\n`, 'utf8');
+
+  for (let turn = 0; turn < maxTurns; turn++) {
+    const body = {
+      model,
+      input: convInput,
+      reasoning: { effort: enforcedEffort },
+      store: Boolean(enableTools && maxTurns > 1),
+      stream: false,
+      ...(instructions && turn === 0 ? { instructions } : {}),
+      ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+      ...(serviceTier ? { service_tier: serviceTier } : {}),
+      ...(enableTools && sandbox === 'read-only' ? { tools: READONLY_HTTP_TOOLS, tool_choice: 'auto' } : {}),
+    };
+
+    let resJson = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const reqStart = Date.now();
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(new Error(`HTTP_TIMEOUT_${timeoutSec}s`)), timeoutSec * 1000);
+      timer.unref?.();
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer magpie',
+            'x-openai-actor-authorization': 'magpie',
+          },
+          body: JSON.stringify(body),
+          signal: ctrl.signal,
+        });
+        rateDurationMs += Date.now() - reqStart;
+        requests++;
+        finalStatus = res.status;
+        if (res.status === 429 || res.status === 503) {
+          retries429++;
+          const retryAfter = Number(res.headers.get('retry-after')) || (1 + attempt * 2);
+          onRetry?.({ status: res.status, retryAfterSec: retryAfter });
+          writeLog(`[http] status=${res.status}, retry_after=${retryAfter}s, attempt=${attempt + 1}`);
+          await new Promise((r) => setTimeout(r, Math.min(15000, retryAfter * 1000)));
+          continue;
+        }
+        const text = await res.text();
+        if (!res.ok) {
+          lastError = `HTTP_${res.status}: ${text.slice(0, 400)}`;
+          writeLog(`[http] error ${lastError}`);
+          break;
+        }
+        resJson = JSON.parse(text);
+        break;
+      } catch (err) {
+        rateDurationMs += Date.now() - reqStart;
+        lastError = err?.message || String(err);
+        writeLog(`[http] exception ${lastError}`);
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!resJson) {
+      return {
+        exit_code: finalStatus === 429 ? 75 : 1,
+        channel: 'http',
+        summary: lastError || 'HTTP worker failed',
+        duration_ms: Date.now() - startedAt,
+        retries_429: retries429,
+        effort: enforcedEffort,
+        telemetry: measureTelemetry(usage, requests, rateDurationMs, Date.now() - startedAt),
+      };
+    }
+
+    if (resJson.usage) addUsage(usage, resJson.usage);
+    const toolCalls = (resJson.output || []).filter((item) => item?.type === 'function_call');
+    if (toolCalls.length === 0 || !enableTools) {
+      finalText = extractResponseText(resJson);
+      break;
+    }
+
+    previousResponseId = resJson.id || '';
+    const outputs = toolCalls.map((tc) => {
+      let args = {};
+      try { args = JSON.parse(tc.arguments || '{}'); } catch {}
+      let result = '';
+      try { result = executeInProcessReadTool(tc.name, args, workDir); }
+      catch (e) { result = JSON.stringify({ error: e.message }); }
+      writeLog(`[http-tool] ${tc.name} -> ${result.slice(0, 120)}`);
+      return { type: 'function_call_output', call_id: tc.call_id, output: result };
+    });
+    convInput = outputs;
+  }
+
+  // 支持结构化补丁输出自动原子落盘
+  if (sandbox !== 'read-only' && finalText) {
+    const patchMatch = finalText.match(/```json\s*(\{\s*"edits"\s*:[\s\S]*?\})\s*```/);
+    if (patchMatch?.[1]) {
+      try {
+        const parsed = JSON.parse(patchMatch[1]);
+        if (Array.isArray(parsed?.edits) && parsed.edits.length > 0) {
+          applyStructuredEdits(workDir, parsed.edits, allowedScope);
+        }
+      } catch (e) {
+        writeLog(`[http-edit-error] ${e.message}`);
+        return {
+          exit_code: 2,
+          channel: 'http',
+          summary: e.message,
+          duration_ms: Date.now() - startedAt,
+          retries_429: retries429,
+          effort: enforcedEffort,
+          telemetry: measureTelemetry(usage, requests, rateDurationMs, Date.now() - startedAt),
+        };
+      }
+    }
+  }
+
+  if (summaryFile) writeUtf8(summaryFile, finalText || '(空响应)');
+  writeLog(`[http] completed duration_ms=${Date.now() - startedAt} effort=${enforcedEffort} model=${model}`);
+  return {
+    exit_code: 0,
+    channel: 'http',
+    summary: finalText,
+    duration_ms: Date.now() - startedAt,
+    retries_429: retries429,
+    effort: enforcedEffort,
+    telemetry: measureTelemetry(usage, requests, rateDurationMs, Date.now() - startedAt),
+  };
+}
+
+// ============================================================================
+// 通道 B：常驻 codex app-server 守护池 + 精简配置 + 降级 codex exec
+// ============================================================================
+
+export function ensureSlimCodexConfig(codexHome) {
+  const cfgPath = path.join(codexHome, 'config.toml');
+  const srcTable = isExistingFile(cfgPath) ? parseTomlTable(readUtf8(cfgPath)) : null;
+  const catalog = srcTable?.getField('model_catalog_json') || 'magpie-desktop-models.json';
+  const baseUrl = srcTable?.getField('model_providers', 'magpie', 'base_url') || 'http://127.0.0.1:3425/v1';
+  const slim = [
+    `model_catalog_json = ${JSON.stringify(catalog)}`,
+    `openai_base_url = "http://127.0.0.1:3425/backend-api/codex"`,
+    `[analytics]`,
+    `enabled = false`,
+    `[model_providers.magpie]`,
+    `name = "magpie"`,
+    `base_url = ${JSON.stringify(baseUrl)}`,
+    `wire_api = "responses"`,
+    `experimental_bearer_token = "magpie"`,
+    `http_headers = { "x-openai-actor-authorization" = "magpie" }`,
+    `requires_openai_auth = true`,
+    `[shell_environment_policy.set]`,
+    `CI = "true"`,
+    `NO_COLOR = "1"`,
+    `PAGER = "cat"`,
+    `[agents]`,
+    `default_subagent_reasoning_effort = "medium"`,
+    '',
+  ].join('\n');
+  writeUtf8(SLIM_CONFIG_PATH, slim);
+  return SLIM_CONFIG_PATH;
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+let activeAppServer = null;
+
+export async function acquireAppServerEndpoint(codexBin) {
+  if (activeAppServer?.alive) return activeAppServer.wsUrl;
+  try {
+    const port = await getFreePort();
+    const wsUrl = `ws://127.0.0.1:${port}`;
+    const child = spawn(codexBin, ['app-server', '--listen', wsUrl], {
+      stdio: ['ignore', 'ignore', 'ignore'],
+      windowsHide: true,
+    });
+    child.unref?.();
+    const ready = await new Promise((resolve) => {
+      const started = Date.now();
+      const poll = () => {
+        if (child.exitCode !== null) return resolve(false);
+        const sock = net.connect(port, '127.0.0.1', () => { sock.destroy(); resolve(true); });
+        sock.on('error', () => {
+          if (Date.now() - started > 4000) resolve(false);
+          else setTimeout(poll, 120);
+        });
+      };
+      poll();
+    });
+    if (ready) {
+      activeAppServer = { wsUrl, child, alive: true };
+      child.once('exit', () => { if (activeAppServer?.child === child) activeAppServer.alive = false; });
+      return wsUrl;
+    }
+    try { child.kill(); } catch {}
+  } catch {}
+  return '';
+}
+
+export function buildCodexArgs({
+  workDir, sandbox, resumeLast = false, resumeSessionId = '', requireGit = false,
+  model = '', effortForCli = '', subagentEffortForCli = '', enableSubagentLimits = false,
+  provider = '', serviceTierForCli = '', useJson = true, ephemeral = true, images = [],
+  summaryFile = '', remoteWsUrl = '', ignoreUserConfig = false,
+}) {
+  const args = ['exec', '--cd', workDir, '--sandbox', sandbox, '--color', 'never'];
+  if (remoteWsUrl) args.push('--remote', remoteWsUrl);
+  if (ignoreUserConfig) args.push('--ignore-user-config');
+  if (useJson) args.push('--json');
+  if (resumeSessionId) args.push('resume', resumeSessionId);
+  else if (resumeLast) args.push('resume', '--last');
+  if (ephemeral && !resumeLast && !resumeSessionId) args.push('--ephemeral');
+  if (!requireGit) args.push('--skip-git-repo-check');
+  if (model) args.push('--model', model);
+  if (provider) args.push('-c', `model_provider="${provider}"`);
+  if (serviceTierForCli) args.push('-c', `service_tier=${JSON.stringify(serviceTierForCli)}`);
+  if (effortForCli) args.push('-c', `model_reasoning_effort="${effortForCli}"`);
+  if (subagentEffortForCli) args.push('-c', `agents.default_subagent_reasoning_effort="${subagentEffortForCli}"`);
+  if (enableSubagentLimits) { args.push('-c', 'agents.max_depth=1'); args.push('-c', 'agents.max_threads=32'); }
+  for (const img of images) args.push('--image', img);
+  args.push('--output-last-message', summaryFile, '-');
+  return args;
+}
+
+export async function runCodexStreaming(codexBin, args, {
+  cwd, input, runLogFile, quiet = false, sandbox = 'workspace-write',
+  timeoutSec = 900, stallTimeoutSec = 120, ttftTimeoutSec = 60,
+}) {
+  const startedAt = Date.now();
+  ensureDir(path.dirname(runLogFile));
+  const logStream = fs.createWriteStream(runLogFile, { flags: 'a', encoding: 'utf8' });
+  const spec = buildWinCmdSpawn(codexBin, args);
+  return new Promise((resolve) => {
+    const child = spawn(spec.cmd, spec.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: spec.isWinCmd });
+    let lastEventAt = Date.now();
+    let firstTokenSeen = false;
+    let settled = false;
+    let timedOut = false;
+    let stalled = false;
+    let sessionId = '';
+    let lastMsg = '';
+    const usage = addUsage({});
+    let requests = 0;
+    let toolCalls = 0;
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(watchdog);
+      logStream.end();
+      const dur = Date.now() - startedAt;
+      resolve({
+        exit_code: timedOut ? 124 : stalled ? 126 : (code ?? 1),
+        channel: 'exec',
+        timed_out: timedOut,
+        stalled,
+        session_id: sessionId,
+        summary: lastMsg,
+        duration_ms: dur,
+        tool_calls: toolCalls,
+        telemetry: measureTelemetry(usage, requests, dur, dur),
+      });
+    };
+
+    const killChild = () => {
+      try {
+        if (process.platform === 'win32' && child.pid) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 3000 });
+        else child.kill('SIGKILL');
+      } catch {}
+    };
+
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      if (timeoutSec > 0 && now - startedAt > timeoutSec * 1000) { timedOut = true; killChild(); return finish(124); }
+      const silenceLimit = (firstTokenSeen ? stallTimeoutSec : ttftTimeoutSec) * 1000;
+      if (silenceLimit > 0 && now - lastEventAt > silenceLimit) { stalled = true; killChild(); return finish(126); }
+    }, 1000);
+    watchdog.unref?.();
+
+    const decoder = new StringDecoder('utf8');
+    let buf = '';
+    const onLine = (line) => {
+      lastEventAt = Date.now();
+      logStream.write(`${line}\n`);
+      if (!quiet) process.stderr.write(`${line}\n`);
+      const t = line.trimStart();
+      if (!t.startsWith('{')) return;
+      try {
+        const ev = JSON.parse(t);
+        if (ev.type === 'thread.started' && ev.thread_id) sessionId = ev.thread_id;
+        if (ev.type === 'turn.started') requests++;
+        if (ev.type === 'turn.completed' && ev.usage) { firstTokenSeen = true; addUsage(usage, ev.usage); }
+        if (ev.type === 'item.completed' && ev.item) {
+          firstTokenSeen = true;
+          if (TOOL_ITEM_TYPES.has(ev.item.type)) toolCalls++;
+          if (ev.item.type === 'agent_message' && ev.item.text) lastMsg = ev.item.text;
+        }
+      } catch {}
+    };
+    child.stdout.on('data', (chunk) => {
+      buf += decoder.write(chunk);
+      const parts = buf.split(/\r?\n/);
+      buf = parts.pop() || '';
+      for (const p of parts) if (p) onLine(p);
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { lastEventAt = Date.now(); logStream.write(chunk); });
+    child.on('error', () => finish(1));
+    child.on('close', (code) => {
+      const tail = buf + decoder.end();
+      if (tail.trim()) onLine(tail);
+      finish(code ?? 0);
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
+}
+
+export function selectExecutionChannel({ channel = 'auto', sandbox = 'read-only', agentName = '', codexInfo = null } = {}) {
+  if (channel === 'http') return 'http';
+  if (channel === 'exec' || channel === 'app-server') return channel;
+  if (codexInfo?.is_override) return 'exec';
+  const lightAgents = new Set(['file-searcher', 'contract-checker', 'backend-code-reviewer', 'frontend-code-reviewer', 'fast-coder', 'auto-fixer']);
+  if (sandbox === 'read-only' || lightAgents.has(String(agentName || ''))) return 'http';
+  return 'app-server';
+}

@@ -1,0 +1,159 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { resolveConcurrencyConfig } from '../scripts/harness-lib.mjs';
+import { AimdConcurrencyLimiter, PathLeaseTable, commitHardlinkOverlay, createHardlinkOverlay, runDagNodes } from '../scripts/dag-scheduler.mjs';
+import { runDirectHttpWorker } from '../scripts/worker-runtime.mjs';
+import { makeTempDir, rmTempDir, startMockResponsesServer, writeFile } from './helpers/fixture.mjs';
+
+test('GEMPIE_MAX_CONCURRENT 三层优先级解析: CLI > env > config.toml > 默认 10', () => {
+  const root = makeTempDir('mhk-env-');
+  const codexHome = path.join(root, 'codex');
+  const prevEnv = process.env.GEMPIE_MAX_CONCURRENT;
+  try {
+    writeFile(path.join(codexHome, 'config.toml'), '[shell_environment_policy.set]\nGEMPIE_MAX_CONCURRENT = "25"\n');
+    delete process.env.GEMPIE_MAX_CONCURRENT;
+    const fromToml = resolveConcurrencyConfig({ codexHome });
+    assert.equal(fromToml.max_concurrent, 25);
+    assert.match(fromToml.max_concurrent_source, /config\.toml/);
+
+    process.env.GEMPIE_MAX_CONCURRENT = '40';
+    const fromEnv = resolveConcurrencyConfig({ codexHome });
+    assert.equal(fromEnv.max_concurrent, 40);
+    assert.equal(fromEnv.max_concurrent_source, 'env:GEMPIE_MAX_CONCURRENT');
+
+    const fromCli = resolveConcurrencyConfig({ cliMaxConcurrent: '60', codexHome });
+    assert.equal(fromCli.max_concurrent, 60);
+    assert.equal(fromCli.max_concurrent_source, 'cli:--max-concurrent');
+  } finally {
+    if (prevEnv === undefined) delete process.env.GEMPIE_MAX_CONCURRENT;
+    else process.env.GEMPIE_MAX_CONCURRENT = prevEnv;
+    rmTempDir(root);
+  }
+});
+
+test('PathLeaseTable: 读共享并发，互不重叠写并发，重叠写串行互斥', async () => {
+  const table = new PathLeaseTable();
+  let activeOverlap = 0;
+  let maxOverlap = 0;
+
+  await Promise.all(['a.js', 'b.js', 'c.js'].map(async (file) => {
+    const rel = await table.acquire([file], 'write');
+    activeOverlap++;
+    maxOverlap = Math.max(maxOverlap, activeOverlap);
+    await new Promise((r) => setTimeout(r, 20));
+    activeOverlap--;
+    rel();
+  }));
+  assert.equal(maxOverlap, 3, '不同路径应并行写');
+
+  let sameOverlap = 0;
+  let maxSameOverlap = 0;
+  await Promise.all([1, 2, 3].map(async () => {
+    const rel = await table.acquire(['shared.js'], 'write');
+    sameOverlap++;
+    maxSameOverlap = Math.max(maxSameOverlap, sameOverlap);
+    await new Promise((r) => setTimeout(r, 15));
+    sameOverlap--;
+    rel();
+  }));
+  assert.equal(maxSameOverlap, 1, '同路径写必须严格互斥');
+});
+
+test('NTFS Hardlink Overlay: 零拷贝隔离修改并原子回写且不污染工作区', () => {
+  const ws = makeTempDir('mhk-overlay-ws-');
+  try {
+    writeFile(path.join(ws, 'mod.js'), 'export const v = 1;\n');
+    const overlay = createHardlinkOverlay(ws, ['mod.js']);
+    const staged = path.join(overlay.overlayDir, 'mod.js');
+    fs.unlinkSync(staged);
+    fs.writeFileSync(staged, 'export const v = 2;\n', 'utf8');
+    // 未 commit 前原文件保持不变
+    assert.equal(fs.readFileSync(path.join(ws, 'mod.js'), 'utf8'), 'export const v = 1;\n');
+    commitHardlinkOverlay(ws, overlay, ['mod.js']);
+    assert.equal(fs.readFileSync(path.join(ws, 'mod.js'), 'utf8'), 'export const v = 2;\n');
+    overlay.cleanup();
+    assert.equal(fs.existsSync(overlay.overlayDir), false);
+  } finally {
+    rmTempDir(ws);
+  }
+});
+
+test('50x 并发核压测: 150 路 Direct HTTP 并发 + Luna 强制 max + 内存增量 < 600MB', async () => {
+  const server = await startMockResponsesServer({ delayMs: 180, fail429Count: 0 });
+  const ws = makeTempDir('mhk-150-');
+  try {
+    const nodes = Array.from({ length: 150 }, (_, i) => ({
+      id: `n-${i + 1}`,
+      agent: 'file-searcher',
+      scope: [`f-${i + 1}.txt`],
+      sandbox: 'read-only',
+      deps: [],
+    }));
+    const memBefore = process.memoryUsage().rss;
+    const t0 = Date.now();
+    const out = await runDagNodes({
+      nodes,
+      maxConcurrent: 150,
+      runNodeFn: async (node, { onRateLimit }) => runDirectHttpWorker({
+        gatewayUrl: server.url,
+        model: 'auto/gpt-6-luna',
+        effort: 'medium', // 即使外部传入 medium 也必须被强制锁回 max
+        input: `Check ${node.id}`,
+        workDir: ws,
+        runLogFile: path.join(ws, 'logs', `${node.id}.log`),
+        sandbox: 'read-only',
+        enableTools: false,
+        onRetry: onRateLimit,
+      }),
+    });
+    const elapsedMs = Date.now() - t0;
+    const memDeltaMb = (process.memoryUsage().rss - memBefore) / (1024 * 1024);
+    const metrics = server.getMetrics();
+
+    assert.equal(out.results.length, 150);
+    assert.ok(out.results.every((r) => r.exit_code === 0), '全部 150 路应执行成功');
+    assert.ok(metrics.peakInFlight >= 130, `真实并发峰值应达到百路级 (实际 ${metrics.peakInFlight})`);
+    assert.ok(metrics.seenEfforts.every((e) => e === 'max'), 'Luna 模型必须 100% 强制锁定 effort=max');
+    assert.ok(memDeltaMb < 600, `150 路并发内存增量应 < 600MB (实际 ${memDeltaMb.toFixed(1)}MB)`);
+    assert.ok(elapsedMs < 15000, `150 路并发墙钟耗时应极低 (实际 ${elapsedMs}ms)`);
+  } finally {
+    await server.close();
+    rmTempDir(ws);
+  }
+});
+
+test('AIMD 自适应并发控制: 遇 429 精确减半退避并恢复', async () => {
+  const server = await startMockResponsesServer({ delayMs: 20, fail429Count: 2 });
+  const ws = makeTempDir('mhk-aimd-');
+  try {
+    const nodes = Array.from({ length: 12 }, (_, i) => ({
+      id: `a-${i + 1}`,
+      agent: 'file-searcher',
+      scope: [`f-${i + 1}.txt`],
+      sandbox: 'read-only',
+      deps: [],
+    }));
+    const out = await runDagNodes({
+      nodes,
+      maxConcurrent: 10,
+      runNodeFn: async (node, { onRateLimit }) => runDirectHttpWorker({
+        gatewayUrl: server.url,
+        model: 'auto/gpt-6-luna',
+        effort: 'max',
+        input: `Check ${node.id}`,
+        workDir: ws,
+        runLogFile: path.join(ws, 'logs', `${node.id}.log`),
+        sandbox: 'read-only',
+        enableTools: false,
+        onRetry: onRateLimit,
+      }),
+    });
+    assert.ok(out.results.every((r) => r.exit_code === 0));
+    assert.ok(out.backoff_events >= 2, `应当触发 429 AIMD 退避 (实际 ${out.backoff_events})`);
+  } finally {
+    await server.close();
+    rmTempDir(ws);
+  }
+});

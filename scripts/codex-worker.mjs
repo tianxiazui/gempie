@@ -1,0 +1,486 @@
+#!/usr/bin/env node
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  normalizeDirKey,
+  parseJudgeEvidenceText,
+  ensureCodexAgentTomlModel,
+  extractScopeEntries,
+  fail as failCli,
+  formatCompactTimestamp,
+  getHarnessPaths,
+  inspectTaskCore,
+  isExistingFile,
+  parseCliArgs as parseCliArgsLib,
+  parseTomlTable,
+  readJsonLinesSafe,
+  readJsonSafe,
+  readMagpieLibrarySubagentModels,
+  readUtf8,
+  resolveConcurrencyConfig,
+  resolveDisplayDir,
+  resolveMagpieLibraryJsonPath,
+  resolveTaskCore,
+  runWithConcurrency,
+  succeed,
+  writeUtf8,
+} from './harness-lib.mjs';
+import { archiveTaskCore, buildReviewPack, updateTaskStatus } from './handoff.mjs';
+import { runPreJudgeChecksAsync } from './pre-judge-check.mjs';
+import {
+  detectWindowsSandboxMode,
+  findCodexBinary,
+  findPathExecutable,
+  hasRipgrepInstalled,
+  loadCatalogModelSlugs,
+  loadMagpieAgentPresets,
+  probeMagpieCodex,
+  resolveAgentPreset,
+  resolveEffectiveWorkerConfig,
+} from './worker-runtime.mjs';
+import { executeWorkerPool, runPipelineCore, validateWorkerPlans } from './dag-scheduler.mjs';
+
+const { CONTROL_ROOT, LOGS_DIR, TELEMETRY_LOG_PATH } = getHarnessPaths();
+const SUBCOMMANDS = new Set(['probe', 'agents', 'run', 'parallel', 'research', 'judge', 'precheck', 'gate', 'pipeline', 'rework', 'stats', 'help']);
+const BOOLEAN_FLAGS = new Set([
+  'resume-last', 'fresh', 'resume', 'no-auto-preset', 'fix', 'no-verify', 'no-judge',
+  'no-archive', 'auto-archive', 'no-subagents', 'no-cache', 'no-probe-cache', 'skip-git-check',
+  'dry-run', 'ephemeral', 'persist-session', 'json', 'json-only', 'quiet', 'raw-spec',
+  'allow-overlap', 'allow-coarse-slice', 'no-state', 'skip-precheck', 'strict-precheck',
+  'fast', 'only-failed-dimensions', 'turbo', 'auto-judge-spec', 'auto-fix', 'no-auto-fix', 'help',
+]);
+const ARRAY_FLAGS = new Set(['image', 'spec']);
+
+function parseParallelSpecs(flags) {
+  const rawList = [];
+  if (typeof flags.specs === 'string' && flags.specs.trim()) rawList.push(...flags.specs.split(',').map((s) => s.trim()).filter(Boolean));
+  if (Array.isArray(flags.spec)) rawList.push(...flags.spec.map((s) => String(s).trim()).filter(Boolean));
+  if (typeof flags['spec-file'] === 'string' && flags['spec-file'].trim()) rawList.push(flags['spec-file'].trim());
+  return rawList.map((entry) => {
+    const m = entry.match(/^([a-z][a-z0-9-]{1,}):(.+)$/i);
+    return {
+      agentName: m ? m[1].trim() : '',
+      specFile: path.resolve(m ? m[2].trim() : entry),
+    };
+  });
+}
+
+function resolveHandoffTask(flags, { optional = false, role = 'exec' } = {}) {
+  const res = resolveTaskCore({ task: flags.task, dir: flags.dir, role, paths: getHarnessPaths() });
+  if (!res.ok) {
+    if (optional) return null;
+    failCli(res.code, res.message, res.candidates ? { candidates: res.candidates } : {}, res.exitCode || 1);
+  }
+  if ([flags['work-dir'], flags.task && flags.dir].some((dir) => dir && normalizeDirKey(dir) !== normalizeDirKey(res.task.workspace))) {
+    failCli('WORKSPACE_MISMATCH', '派发目录与任务登记目录不一致。', {}, 2);
+  }
+  return res.task;
+}
+
+function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAttempt, codexHome, cfgTable, opts, actionName, tag }) {
+  const num = idx + 1;
+  const label = `${tag.toUpperCase()}${num}`;
+  const catalogSlugs = loadCatalogModelSlugs(codexHome);
+  const allPresets = loadMagpieAgentPresets(codexHome, catalogSlugs);
+  const defaultAgent = opts.agent || (actionName === 'research' && !flagsNoAuto(opts) ? 'file-searcher' : '');
+  const agentName = item.agentName || defaultAgent;
+  const agentPreset = agentName ? resolveAgentPreset(agentName, codexHome, allPresets, failCli) : null;
+  const wCfg = resolveEffectiveWorkerConfig({
+    modelOverride: opts.model,
+    effortOverride: opts.effort,
+    subagentEffortOverride: opts.subagentEffort,
+    serviceTierOverride: opts.serviceTier,
+    sandbox: opts.sandbox,
+    codexHome,
+    configDefaultModel: cfgTable?.getField('model') || '',
+    configDefaultEffort: cfgTable?.getField('model_reasoning_effort') || 'medium',
+    configSubagentEffort: cfgTable?.getField('agents', 'default_subagent_reasoning_effort') || 'medium',
+    agentPreset,
+    isJudge: actionName === 'judge',
+    fastJudge: opts.fastJudge,
+  });
+  const attemptSummaryFile = path.join(LOGS_DIR, `${baseName}-attempt-${nextAttempt}-${tag}${num}-summary.md`);
+  const attemptRunLogFile = path.join(LOGS_DIR, `${baseName}-attempt-${nextAttempt}-${tag}${num}-run.log`);
+  const promptInput = opts.rawSpec
+    ? specContent
+    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}\n${specContent}`;
+
+  return {
+    id: label,
+    deps: [],
+    index: num,
+    label,
+    spec_file: item.specFile,
+    scope_entries: extractScopeEntries(specContent),
+    agent_preset: agentPreset ? { name: agentPreset.name, model: agentPreset.model, healthy: agentPreset.healthy } : null,
+    effective_model: wCfg.effectiveModel,
+    model_for_cli: wCfg.modelForCli,
+    effective_effort: wCfg.effectiveEffort,
+    effective_subagent_effort: wCfg.effectiveSubagentEffort,
+    luna_forced_max: wCfg.lunaForcedMax,
+    service_tier: wCfg.configuredServiceTier,
+    sandbox: wCfg.sandbox,
+    logical_sandbox: wCfg.logicalSandbox,
+    no_subagents: opts.noSubagents,
+    require_git: opts.requireGit,
+    ephemeral: opts.ephemeral,
+    attempt_summary_file: attemptSummaryFile,
+    attempt_run_log_file: attemptRunLogFile,
+    prompt_input: promptInput,
+  };
+}
+
+function flagsNoAuto(opts) {
+  return Boolean(opts.noAutoPreset || opts.rawSpec);
+}
+
+function cmdProbe(flags) {
+  const noCache = Boolean(flags['no-probe-cache']);
+  const magpie = probeMagpieCodex({ noCache });
+  const codexHome = magpie.codex_home;
+  const codex = findCodexBinary({ explicitBin: flags['codex-bin'] || '', noCache });
+  const presets = loadMagpieAgentPresets(codexHome, loadCatalogModelSlugs(codexHome));
+  const conc = resolveConcurrencyConfig({
+    cliMaxConcurrent: flags['max-concurrent'],
+    cliChannel: flags.channel,
+    codexHome,
+    magpieDataDir: magpie.data_dir,
+  });
+  succeed({
+    action: 'probe',
+    codex_bin: codex.bin,
+    version: codex.version,
+    ripgrep: hasRipgrepInstalled({ noCache }),
+    magpie,
+    windows_sandbox: detectWindowsSandboxMode(codexHome),
+    concurrency_config: conc,
+    agent_presets: {
+      total: presets.length,
+      healthy: presets.filter((p) => p.healthy).length,
+      names: presets.map((p) => p.name),
+    },
+  });
+}
+
+function cmdAgents(flags) {
+  const magpie = probeMagpieCodex({ noCache: Boolean(flags['no-probe-cache']) });
+  const codexHome = magpie.codex_home;
+  const catalogSlugs = loadCatalogModelSlugs(codexHome);
+  if (flags.fix) {
+    const libModels = readMagpieLibrarySubagentModels(resolveMagpieLibraryJsonPath({ codexHome }));
+    for (const [slug, info] of libModels.entries()) {
+      const tomlPath = path.join(codexHome, 'agents', `${slug}.toml`);
+      if (isExistingFile(tomlPath)) ensureCodexAgentTomlModel(tomlPath, info.model, { syncExisting: true });
+    }
+  }
+  const presets = loadMagpieAgentPresets(codexHome, catalogSlugs);
+  const warnings = presets.flatMap((p) => p.warnings.map((w) => `${p.name}: ${w}`));
+  const fallbackCount = presets.filter((p) => p.model_source !== 'toml' && p.model).length;
+  succeed({
+    action: 'agents',
+    codex_home: codexHome,
+    catalog_found: catalogSlugs.size > 0,
+    total: presets.length,
+    ok_count: presets.filter((p) => p.healthy && p.model_source === 'toml').length,
+    inherit_count: presets.filter((p) => !p.model).length,
+    fallback_count: fallbackCount,
+    warning_count: warnings.length,
+    notes: warnings,
+    agents: presets.map(({ developer_instructions, ...rest }) => rest),
+  });
+}
+
+function cmdStats(flags) {
+  const rows = readJsonLinesSafe(TELEMETRY_LOG_PATH).filter((r) => !flags.task || r.task_id === flags.task);
+  const byModel = new Map();
+  for (const r of rows) {
+    const m = r.model || 'unknown';
+    if (!byModel.has(m)) byModel.set(m, { model: m, calls: 0, ok: 0, fail: 0, uncached_in: 0, cached_in: 0, out: 0, dur_ms: 0, rate_ms: 0 });
+    const agg = byModel.get(m);
+    agg.calls++;
+    if (r.exit_code === 0) agg.ok++; else agg.fail++;
+    agg.uncached_in += r.usage?.uncached_input_tokens || 0;
+    agg.cached_in += r.usage?.cached_input_tokens || 0;
+    agg.out += r.usage?.output_tokens || 0;
+    agg.dur_ms += r.duration_ms || 0;
+    agg.rate_ms += r.rate_duration_ms || r.duration_ms || 0;
+  }
+  const models = Array.from(byModel.values()).map((a) => {
+    const totalIn = a.uncached_in + a.cached_in;
+    return {
+      model: a.model,
+      calls: a.calls,
+      ok_rate_pct: a.calls ? Number(((a.ok / a.calls) * 100).toFixed(1)) : 0,
+      input_m: Number((a.uncached_in / 1e6).toFixed(2)),
+      cached_m: Number((a.cached_in / 1e6).toFixed(2)),
+      output_m: Number((a.out / 1e6).toFixed(2)),
+      output_tps: a.rate_ms > 0 && a.out > 0 ? Number((a.out / (a.rate_ms / 1000)).toFixed(1)) : 0,
+      cache_hit_pct: totalIn > 0 ? Number(((a.cached_in / totalIn) * 100).toFixed(1)) : 0,
+    };
+  });
+  const lines = ['| 模型 | 调用 | 输入(M) | 已缓存(M) | 输出(M) | 实测速率(t/s) | 缓存(%) |', '|---|---:|---:|---:|---:|---:|---:|'];
+  for (const m of models) lines.push(`| ${m.model} | ${m.calls} | ${m.input_m.toFixed(2)} | ${m.cached_m.toFixed(2)} | ${m.output_m.toFixed(2)} | ${m.output_tps} | ${m.cache_hit_pct}% |`);
+  const payload = { action: 'stats', total_calls: rows.length, models, markdown_table: models.length ? lines.join('\n') : '无 Codex 用量' };
+  if (flags['json-only']) process.stdout.write(`${JSON.stringify(payload)}\n`);
+  else succeed(payload);
+}
+
+async function runVerifyChild(task, extraFlags = {}) {
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'skills', 'verify-gate', 'scripts', 'run-verify.mjs');
+  const fallbackScript = path.join(CONTROL_ROOT, 'scripts', 'run-verify.mjs');
+  const target = isExistingFile(script) ? script : fallbackScript;
+  const args = [target, '--task', task.task_id];
+  if (extraFlags.serial) args.push('--serial');
+  return new Promise((resolve) => {
+    execFile(process.execPath, args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+      let parsed = null;
+      try { parsed = JSON.parse(stdout); } catch {}
+      resolve({ ...(parsed || {}), exit_code: err?.code ?? (parsed?.ok ? 0 : 1) });
+    });
+  });
+}
+
+async function executeAction(actionName, flags, boundTask = null) {
+  const magpie = probeMagpieCodex({ noCache: Boolean(flags['no-probe-cache']) });
+  const codexHome = magpie.codex_home;
+  const cfgPath = path.join(codexHome, 'config.toml');
+  const cfgTable = isExistingFile(cfgPath) ? parseTomlTable(readUtf8(cfgPath)) : null;
+  let concCfg;
+  try {
+    concCfg = resolveConcurrencyConfig({
+      cliMaxConcurrent: flags['max-concurrent'],
+      cliChannel: flags.channel,
+      codexHome,
+      magpieDataDir: magpie.data_dir,
+    });
+  } catch (e) { failCli('INVALID_MAX_CONCURRENT', e.message, {}, 2); }
+
+  const task = boundTask || ((!flags['work-dir'] || flags.task || flags.dir) ? resolveHandoffTask(flags) : null);
+  const workDir = resolveDisplayDir(flags['work-dir'] || task?.workspace || process.cwd());
+  const parsedSpecs = parseParallelSpecs(flags);
+  if (parsedSpecs.length === 0 && task?.plan_path && isExistingFile(task.plan_path)) {
+    parsedSpecs.push({ agentName: flags.agent || '', specFile: path.resolve(task.plan_path) });
+  }
+  if (parsedSpecs.length === 0) failCli('MISSING_SPEC_FILES', `${actionName} 模式必须提供 --specs 或 --spec-file。`, {}, 2);
+
+  const specContents = parsedSpecs.map(({ specFile }) => {
+    if (!isExistingFile(specFile)) failCli('SPEC_FILE_NOT_FOUND', `Spec 文件不存在: ${specFile}`, {}, 2);
+    return readUtf8(specFile);
+  });
+
+  const tag = actionName === 'judge' ? 'j' : actionName === 'research' ? 'r' : 'w';
+  const baseName = task && actionName !== 'judge' ? task.task_id : `${task?.task_id || actionName}-${formatCompactTimestamp()}-${process.pid}`;
+  const writable = !['judge', 'research'].includes(actionName);
+  const nextAttempt = task ? task.attempt + (writable ? 1 : 0) : 1;
+  const opts = {
+    agent: flags.agent || '',
+    model: typeof flags.model === 'string' ? flags.model.trim() : '',
+    effort: typeof flags['reasoning-effort'] === 'string' ? flags['reasoning-effort'].trim().toLowerCase() : '',
+    subagentEffort: typeof flags['subagent-effort'] === 'string' ? flags['subagent-effort'].trim().toLowerCase() : '',
+    serviceTier: typeof flags['service-tier'] === 'string' ? flags['service-tier'].trim() : '',
+    sandbox: actionName === 'research' || actionName === 'judge' ? 'read-only' : (flags.sandbox || 'workspace-write'),
+    noSubagents: Boolean(flags['no-subagents']),
+    requireGit: Boolean(flags['skip-git-check']) ? false : false,
+    ephemeral: flags.ephemeral !== undefined ? Boolean(flags.ephemeral) : actionName !== 'parallel',
+    rawSpec: Boolean(flags['raw-spec']),
+    noAutoPreset: Boolean(flags['no-auto-preset']),
+    fastJudge: Boolean(flags.fast || flags.turbo),
+  };
+
+  const workers = parsedSpecs.map((item, idx) => buildWorkerPlanItem({
+    item, idx, specContent: specContents[idx], workDir, baseName, nextAttempt, codexHome, cfgTable, opts, actionName, tag,
+  }));
+  validateWorkerPlans(workers, flags['allow-overlap']);
+  if (flags.reviewContext) {
+    for (const worker of workers) worker.prompt_input += `\n${flags.reviewContext}`;
+  }
+
+  if (flags['dry-run']) {
+    return {
+      action: `${actionName}-dry-run`,
+      task_id: task?.task_id || null,
+      work_dir: workDir,
+      max_concurrent: Math.min(workers.length, concCfg.max_concurrent),
+      configured_max_concurrent: concCfg.max_concurrent,
+      max_concurrent_source: concCfg.max_concurrent_source,
+      channel: concCfg.channel,
+      gateway_url: concCfg.gateway_url,
+      workers,
+      exit_code: 0,
+    };
+  }
+
+  const codexBin = findCodexBinary({ explicitBin: flags['codex-bin'] || '', noCache: Boolean(flags['no-probe-cache']) });
+  const startedAt = Date.now();
+  if (task && !flags['no-state'] && workers.some((worker) => worker.logical_sandbox !== 'read-only')) {
+    updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
+  }
+  const poolOut = await executeWorkerPool({
+    workers,
+    workDir,
+    task,
+    maxConcurrent: concCfg.max_concurrent,
+    channel: concCfg.channel,
+    gatewayUrl: concCfg.gateway_url,
+    codexBin,
+    codexHome,
+    timeoutSec: Number(flags.timeout) || 900,
+    stallTimeoutSec: Number(flags['stall-timeout']) || (flags.turbo ? 75 : 120),
+    ttftTimeoutSec: Number(flags['ttft-timeout']) || (flags.turbo ? 45 : 60),
+    quiet: Boolean(flags.quiet),
+    actionName,
+  });
+
+  const failed = poolOut.results.filter((r) => r.exit_code !== 0);
+  const payload = {
+    action: actionName,
+    task_id: task?.task_id || null,
+    work_dir: workDir,
+    wall_duration_ms: Date.now() - startedAt,
+    configured_max_concurrent: concCfg.max_concurrent,
+    max_concurrent_source: concCfg.max_concurrent_source,
+    peak_in_flight: poolOut.peak_in_flight,
+    backoff_events: poolOut.backoff_events,
+    final_window: poolOut.final_window,
+    total_workers: poolOut.results.length,
+    succeeded_workers: poolOut.results.length - failed.length,
+    failed_workers: failed.length,
+    results: poolOut.results,
+  };
+  return { ...payload, ok: failed.length === 0, exit_code: failed[0]?.exit_code || 0 };
+}
+
+async function runJudge(task, flags) {
+  const request = { ...flags, task: task.task_id };
+  if (!parseParallelSpecs(request).length) request['spec-file'] = task.plan_path;
+  if (flags['dry-run']) return executeAction('judge', request, task);
+  const before = inspectTaskCore({ task: task.task_id });
+  if (!before.workspace_revision || !task.attempt_started_at || before.task.execution_token !== task.execution_token) {
+    return { ok: false, code: 'JUDGE_CONTEXT_INVALID', exit_code: 2 };
+  }
+  const report = task.judge_report_path;
+  const pack = buildReviewPack({ task });
+  request.reviewContext = [
+    readUtf8(pack.review_pack_path),
+    '独立评审以上实际变更与验证证据。输出独立裁判结论（PASS、IMPL_FIX、ARCH_MISMATCH 或 EVIDENCE_ONLY），',
+    '并分别按 5 分制输出需求贴合与 Scope 纯净度、边界与异常完备性、架构契约一致性、可运行证据完整度，每项格式为 名称: N/5。',
+  ].join('\n');
+  writeUtf8(report, '裁判进行中\n');
+  const result = await executeAction('judge', request, task);
+  if (!result.ok) return result;
+  const after = inspectTaskCore({ task: task.task_id });
+  if (before.workspace_revision !== after.workspace_revision || after.task.execution_token !== task.execution_token) {
+    return { ok: false, code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
+  }
+  const reviews = result.results.map((item) => isExistingFile(item.summary_file) ? readUtf8(item.summary_file) : '');
+  const passed = reviews.every((text) => parseJudgeEvidenceText(text).validCore);
+  writeUtf8(report, [`Workspace-SHA256: ${before.workspace_revision}`, ...reviews,
+    ...(passed ? [] : ['独立裁判结论: IMPL_FIX'])].join('\n'));
+  return { ...result, judge_report_path: report, ok: passed, exit_code: passed ? 0 : 3, ...(!passed && { code: 'JUDGE_FAILED' }) };
+}
+
+async function runGate(flags) {
+  let task = resolveHandoffTask(flags, { role: 'accept' });
+  if (flags['dry-run']) return { action: 'gate-dry-run', task_id: task.task_id, verify: !flags['no-verify'], judge: !flags['no-judge'] };
+  if (!task.attempt_started_at && !flags['no-verify']) {
+    updateTaskStatus({ task: task.task_id, phase: 'EXEC' });
+    task = resolveHandoffTask({ task: task.task_id });
+  }
+  const verify = flags['no-verify'] ? { skipped: true } : await runVerifyChild(task, flags);
+  if (verify.exit_code) return { ok: false, stage: 'verify', verify, exit_code: verify.exit_code };
+  const judge = flags['no-judge'] ? { skipped: true } : await runJudge(task, flags);
+  if (judge.exit_code) return { ok: false, stage: 'judge', judge, exit_code: judge.exit_code };
+  const archive = flags['auto-archive'] ? archiveTaskCore({ task: task.task_id }) : undefined;
+  return { action: 'gate', verify, judge, archive, ok: archive?.ok ?? true, exit_code: archive?.exit_code ?? 0, code: archive?.code };
+}
+
+async function cmdPipeline(flags) {
+  const task = resolveHandoffTask(flags);
+  const magpie = probeMagpieCodex({ noCache: Boolean(flags['no-probe-cache']) });
+  const codexHome = magpie.codex_home;
+  const cfgTable = isExistingFile(path.join(codexHome, 'config.toml')) ? parseTomlTable(readUtf8(path.join(codexHome, 'config.toml'))) : null;
+  const concCfg = resolveConcurrencyConfig({ cliMaxConcurrent: flags['max-concurrent'], cliChannel: flags.channel, codexHome, magpieDataDir: magpie.data_dir });
+  const dag = flags.dag === undefined ? {} : typeof flags.dag === 'string' && readJsonSafe(path.resolve(flags.dag), null);
+  if (!dag || typeof dag !== 'object' || Array.isArray(dag)) failCli('INVALID_DAG_FILE', '无法读取有效的 DAG 对象。', {}, 2);
+  const tier = String(flags.tier || dag.tier || 'L1').toUpperCase();
+  const judgeTier = flags['judge-tier'] ?? dag.judge_tier ?? (tier === 'L1' ? 'fast' : 'full');
+  const rounds = flags['max-fix-rounds'] ?? dag.max_fix_rounds ?? 2;
+  const maxFixRounds = Number(rounds);
+  if (!['L0', 'L1', 'L2'].includes(tier) || !['skip', 'fast', 'full'].includes(judgeTier) ||
+      !/^\d+$/.test(String(rounds)) || !Number.isSafeInteger(maxFixRounds) ||
+      ['auto_fix', 'auto_archive'].some((key) => dag[key] !== undefined && typeof dag[key] !== 'boolean')) {
+    failCli('INVALID_DAG_FILE', '流水线层级、自动修复、归档或修复轮次配置无效。', {}, 2);
+  }
+  const codexBin = flags['dry-run'] ? null : findCodexBinary({ explicitBin: flags['codex-bin'] || '', noCache: Boolean(flags['no-probe-cache']) });
+
+  const out = await runPipelineCore({
+    task,
+    dag,
+    tier,
+    fallbackSpecs: parseParallelSpecs(flags).map(({ agentName, specFile }) => agentName ? `${agentName}:${specFile}` : specFile),
+    dryRun: Boolean(flags['dry-run']),
+    allowOverlap: Boolean(flags['allow-overlap']),
+    autoFix: !flags['no-auto-fix'] && (flags['auto-fix'] ?? dag.auto_fix ?? (tier !== 'L0')),
+    maxFixRounds,
+    autoArchive: !flags['no-archive'] && Boolean(flags['auto-archive'] || dag.auto_archive),
+    runJudgeFn: tier === 'L0' || judgeTier === 'skip' ? null : (current) => runJudge(current, {
+      task: current.task_id, channel: flags.channel, 'codex-bin': flags['codex-bin'],
+      agent: flags['judge-agent'] || (judgeTier === 'fast' ? 'contract-checker' :
+        current.scope.length && current.scope.every((entry) => /\.(?:jsx|tsx|vue|svelte|css|scss|html)$/i.test(entry)) ?
+          'frontend-code-reviewer' : 'backend-code-reviewer'),
+      fast: judgeTier === 'fast',
+    }),
+    concurrencyCfg: concCfg,
+    codexBin,
+    codexHome,
+    resolveWorkerFn: ({ label, agent, specFile, attempt }) => buildWorkerPlanItem({
+      item: { agentName: agent, specFile },
+      idx: 0,
+      specContent: readUtf8(specFile),
+      workDir: task.workspace,
+      baseName: task.task_id,
+      nextAttempt: attempt,
+      codexHome,
+      cfgTable,
+      opts: { agent, model: flags.model || '', effort: flags['reasoning-effort'] || '', subagentEffort: flags['subagent-effort'] || '', serviceTier: flags['service-tier'] || '', sandbox: 'workspace-write', ephemeral: false },
+      actionName: 'parallel',
+      tag: label.toLowerCase(),
+    }),
+    runVerifyFn: (t) => runVerifyChild(t, flags),
+  });
+  process.exitCode = out.exit_code || 0;
+  succeed(out);
+}
+
+async function main() {
+  const { command, flags } = parseCliArgsLib(process.argv, { booleanFlags: BOOLEAN_FLAGS, arrayFlags: ARRAY_FLAGS, subcommands: SUBCOMMANDS, defaultCommand: 'run' });
+  if (flags['dry-run']) flags['no-probe-cache'] = true;
+  if (command === 'help' || flags.help) return succeed({ action: 'help', commands: [...SUBCOMMANDS] });
+  if (command === 'probe') return cmdProbe(flags);
+  if (command === 'agents') return cmdAgents(flags);
+  if (command === 'stats') return cmdStats(flags);
+  if (command === 'precheck') {
+    const snap = inspectTaskCore({ task: flags.task, dir: flags.dir });
+    if (!snap.ok) failCli(snap.code, snap.message, {}, snap.exitCode || 1);
+    const res = await runPreJudgeChecksAsync({ workspace: snap.task.workspace, inspectSnapshot: snap, requireVerifyLog: !flags['no-verify'] });
+    if (!res.ok) process.exitCode = 2;
+    return succeed({ action: 'precheck', ...res });
+  }
+  if (command === 'pipeline') return cmdPipeline(flags);
+  let result;
+  if (command === 'gate') result = await runGate(flags);
+  else if (command === 'judge' && (flags.task || !flags['work-dir'])) result = await runJudge(resolveHandoffTask(flags, { role: 'accept' }), flags);
+  else result = await executeAction(command, flags);
+  process.exitCode = result.exit_code || 0;
+  succeed(result);
+}
+
+const isCliMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isCliMain) {
+  main().catch((err) => failCli(err.workflowCode || 'CODEX_WORKER_FATAL', err?.message || String(err), {}, err.workflowCode ? 2 : 1));
+}
+
+export { probeMagpieCodex, findCodexBinary, hasRipgrepInstalled, findPathExecutable, loadCatalogModelSlugs, runWithConcurrency };

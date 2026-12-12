@@ -1,0 +1,641 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { createHash } from 'node:crypto';
+import {
+  matchesScopeEntry,
+  resolveTaskCore,
+  ensureDir,
+  normalizeScopeToken,
+  getHarnessPaths,
+  inspectTaskCore,
+  isExistingFile,
+  normalizeRelPath,
+  readUtf8,
+  sha256Text,
+  writeUtf8,
+} from './harness-lib.mjs';
+import { archiveTaskCore, scopeAddCore, updateTaskStatus } from './handoff.mjs';
+import { runPreJudgeChecksAsync } from './pre-judge-check.mjs';
+import {
+  acquireAppServerEndpoint,
+  buildCodexArgs,
+  ensureSlimCodexConfig,
+  recordWorkerTelemetry,
+  runCodexStreaming,
+  runDirectHttpWorker,
+  selectExecutionChannel,
+} from './worker-runtime.mjs';
+
+const { LOGS_DIR } = getHarnessPaths();
+
+// ============================================================================
+// 1. PathLeaseTable：路径级读写租约（只读共享并发，互不重叠写并行）
+// ============================================================================
+
+function invalidPlan(message, workflowCode = 'INVALID_DAG_FILE') {
+  throw Object.assign(new Error(message), { workflowCode });
+}
+
+function scopesIntersect(left, right) {
+  const normalize = (value) => {
+    const token = normalizeScopeToken(value);
+    return process.platform === 'win32' ? token.toLowerCase() : token;
+  };
+  const first = normalize(left);
+  const second = normalize(right);
+  if (matchesScopeEntry(first, second) || matchesScopeEntry(second, first)) return true;
+  if (!first.includes('*') && !second.includes('*')) return false;
+  const prefix = (token) => token.split('*')[0];
+  const suffix = (token) => token.slice(token.lastIndexOf('*') + 1);
+  const compatible = (part, other) => {
+    if (!part.includes('*')) return matchesScopeEntry(part, other);
+    if (!other.includes('*')) return matchesScopeEntry(other, part);
+    return (prefix(part).startsWith(prefix(other)) || prefix(other).startsWith(prefix(part))) &&
+      (suffix(part).endsWith(suffix(other)) || suffix(other).endsWith(suffix(part)));
+  };
+  const parts = first.split('/');
+  const others = second.split('/');
+  for (let index = 0; index < Math.min(parts.length, others.length); index++) {
+    if (parts[index].includes('**') || others[index].includes('**')) {
+      return compatible(parts.at(-1), others.at(-1)) || !first.includes('*') || !second.includes('*');
+    }
+    if (!compatible(parts[index], others[index])) return false;
+  }
+  return parts.length === others.length || !(parts.length < others.length ? first : second).includes('*');
+}
+
+export class PathLeaseTable {
+  constructor() {
+    this.readers = new Map();
+    this.writers = new Set();
+    this.waiters = [];
+  }
+
+  _norm(p) {
+    const n = normalizeRelPath(p);
+    return process.platform === 'win32' ? n.toLowerCase() : n;
+  }
+
+  _canAcquire(paths, mode) {
+    const normPaths = paths.length ? paths.map((p) => this._norm(p)) : ['.'];
+    for (const p of normPaths) {
+      for (const w of this.writers) if (scopesIntersect(p, w)) return false;
+      if (mode === 'write') {
+        for (const [r, cnt] of this.readers.entries()) if (cnt > 0 && scopesIntersect(p, r)) return false;
+      }
+    }
+    return true;
+  }
+
+  async acquire(paths = [], mode = 'read') {
+    const normPaths = paths.length ? paths.map((p) => this._norm(p)) : ['.'];
+    if (!this._canAcquire(normPaths, mode)) {
+      await new Promise((resolve) => this.waiters.push({ normPaths, mode, resolve }));
+      return () => this.release(normPaths, mode);
+    }
+    if (mode === 'write') {
+      for (const p of normPaths) this.writers.add(p);
+    } else {
+      for (const p of normPaths) this.readers.set(p, (this.readers.get(p) || 0) + 1);
+    }
+    return () => this.release(normPaths, mode);
+  }
+
+  release(normPaths, mode) {
+    if (mode === 'write') {
+      for (const p of normPaths) this.writers.delete(p);
+    } else {
+      for (const p of normPaths) {
+        const next = (this.readers.get(p) || 0) - 1;
+        if (next <= 0) this.readers.delete(p);
+        else this.readers.set(p, next);
+      }
+    }
+    for (let i = 0; i < this.waiters.length;) {
+      const w = this.waiters[i];
+      if (this._canAcquire(w.normPaths, w.mode)) {
+        this.waiters.splice(i, 1);
+        if (w.mode === 'write') {
+          for (const p of w.normPaths) this.writers.add(p);
+        } else {
+          for (const p of w.normPaths) this.readers.set(p, (this.readers.get(p) || 0) + 1);
+        }
+        w.resolve();
+      } else {
+        i++;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 2. AimdConcurrencyLimiter：自适应并发窗口（支持 1..150 路）
+// ============================================================================
+
+export class AimdConcurrencyLimiter {
+  constructor(maxLimit = 10) {
+    this.maxLimit = Math.max(1, maxLimit);
+    this.window = this.maxLimit;
+    this.inFlight = 0;
+    this.peakInFlight = 0;
+    this.successStreak = 0;
+    this.backoffEvents = 0;
+    this.queue = [];
+  }
+
+  async run(fn) {
+    if (this.inFlight >= Math.floor(this.window)) {
+      await new Promise((resolve) => this.queue.push(resolve));
+    } else {
+      this.inFlight++;
+    }
+    if (this.inFlight > this.peakInFlight) this.peakInFlight = this.inFlight;
+    try {
+      const res = await fn({
+        onRateLimit: () => {
+          this.backoffEvents++;
+          this.successStreak = 0;
+          this.window = Math.max(1, Math.floor(this.window / 2));
+        },
+      });
+      this.successStreak++;
+      if (this.successStreak >= 4 && this.window < this.maxLimit) {
+        this.window = Math.min(this.maxLimit, this.window + 1);
+        this.successStreak = 0;
+      }
+      return res;
+    } finally {
+      this.inFlight--;
+      this._drain();
+    }
+  }
+
+  _drain() {
+    while (this.queue.length > 0 && this.inFlight < Math.floor(this.window)) {
+      const next = this.queue.shift();
+      this.inFlight++;
+      next();
+    }
+  }
+}
+
+// ============================================================================
+// 3. NTFS Hardlink Overlay：Zero-Git 目录零拷贝沙箱与 CAS 原子回写
+// ============================================================================
+
+export function createHardlinkOverlay(workDir, scopeFiles = []) {
+  const overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-overlay-'));
+  const baseHashes = new Map();
+  for (const rel of scopeFiles) {
+    const cleanRel = normalizeRelPath(rel);
+    const src = path.resolve(workDir, cleanRel);
+    const dst = path.resolve(overlayDir, cleanRel);
+    if (!isExistingFile(src)) continue;
+    ensureDir(path.dirname(dst));
+    baseHashes.set(cleanRel, sha256Text(readUtf8(src)));
+    try { fs.linkSync(src, dst); } catch { fs.copyFileSync(src, dst); }
+  }
+  return {
+    overlayDir,
+    baseHashes,
+    cleanup() {
+      try { fs.rmSync(overlayDir, { recursive: true, force: true }); } catch {}
+    },
+  };
+}
+
+export function commitHardlinkOverlay(workDir, overlay, scopeFiles = []) {
+  const committed = [];
+  for (const rel of scopeFiles) {
+    const cleanRel = normalizeRelPath(rel);
+    const dst = path.resolve(workDir, cleanRel);
+    const staged = path.resolve(overlay.overlayDir, cleanRel);
+    if (!isExistingFile(staged)) continue;
+    const expectedBase = overlay.baseHashes.get(cleanRel);
+    if (expectedBase !== undefined && isExistingFile(dst)) {
+      const currentBase = sha256Text(readUtf8(dst));
+      if (currentBase !== expectedBase) throw new Error(`OVERLAY_CAS_CONFLICT: ${cleanRel} 基线已漂移`);
+    }
+    ensureDir(path.dirname(dst));
+    fs.copyFileSync(staged, dst);
+    committed.push(cleanRel);
+  }
+  return committed;
+}
+
+// ============================================================================
+// 4. DAG 规范化与事件驱动调度器
+// ============================================================================
+
+export function normalizeDagNodes(dag = {}, fallbackSpecs = [], defaultAgent = 'fast-coder') {
+  if (dag.nodes !== undefined && dag.batches !== undefined) invalidPlan('nodes 和 batches 不能同时声明。');
+  if (dag.nodes !== undefined && (!Array.isArray(dag.nodes) || !dag.nodes.length)) invalidPlan('nodes 必须为非空数组。');
+  if (dag.batches !== undefined && (!Array.isArray(dag.batches) || !dag.batches.length)) invalidPlan('batches 必须为非空数组。');
+  if (Array.isArray(dag.nodes) && dag.nodes.length > 0) {
+    for (const node of dag.nodes) {
+      if (typeof node?.spec !== 'string' || !node.spec.trim() ||
+          (node.id !== undefined && !String(node.id ?? '').trim()) ||
+          (node.deps !== undefined && !Array.isArray(node.deps)) ||
+          (node.scope !== undefined && (!Array.isArray(node.scope) || node.scope.some((item) => typeof item !== 'string' || !item.trim()))) ||
+          (node.channel !== undefined && !['auto', 'exec', 'http', 'app-server'].includes(node.channel))) invalidPlan('节点 spec、scope、channel 或 deps 无效。');
+    }
+    return dag.nodes.map((n, idx) => ({
+      id: String(n.id || `node-${idx + 1}`),
+      agent: String(n.agent || defaultAgent),
+      channel: n.channel || '',
+      spec: String(n.spec || ''),
+      scope: Array.isArray(n.scope) ? n.scope : [],
+      deps: Array.isArray(n.deps) ? n.deps.map(String) : [],
+    }));
+  }
+  const batches = Array.isArray(dag.batches) && dag.batches.length > 0
+    ? dag.batches
+    : (fallbackSpecs.length ? [{ name: 'batch-1', specs: fallbackSpecs }] : []);
+  const nodes = [];
+  let prevIds = [];
+  for (let b = 0; b < batches.length; b++) {
+    const batch = batches[b];
+    if (!Array.isArray(batch?.specs) || !batch.specs.length || batch.specs.some((spec) => typeof spec !== 'string' || !spec.trim())) invalidPlan(`第 ${b + 1} 批 specs 无效。`);
+    const curIds = [];
+    const list = Array.isArray(batch.specs) ? batch.specs : [];
+    for (let i = 0; i < list.length; i++) {
+      const raw = String(list[i] || '');
+      const m = raw.match(/^([a-z][a-z0-9-]{1,}):(.+)$/i);
+      const agent = m ? m[1] : defaultAgent;
+      const spec = m ? m[2] : raw;
+      const id = `${batch.name || `b${b + 1}`}-w${i + 1}`;
+      curIds.push(id);
+      nodes.push({ id, agent, channel: '', spec, scope: [], deps: [...prevIds] });
+    }
+    prevIds = curIds;
+  }
+  return nodes;
+}
+
+export function validateWorkerPlans(nodes, allowOverlap = false) {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  if (byId.size !== nodes.length) invalidPlan('DAG 节点 ID 重复。');
+  const ancestors = new Map();
+  const visiting = new Set();
+  function collect(id) {
+    if (!byId.has(id)) invalidPlan(`依赖节点不存在: ${id}`);
+    if (visiting.has(id)) invalidPlan(`DAG 存在循环依赖: ${id}`);
+    if (ancestors.has(id)) return ancestors.get(id);
+    visiting.add(id);
+    const parents = new Set(byId.get(id).deps);
+    for (const parent of byId.get(id).deps) {
+      for (const ancestor of collect(parent)) parents.add(ancestor);
+    }
+    visiting.delete(id);
+    ancestors.set(id, parents);
+    return parents;
+  }
+  for (const node of nodes) collect(node.id);
+  if (allowOverlap) return;
+  const writable = nodes.filter((node) => node.logical_sandbox !== 'read-only');
+  for (const [index, node] of writable.entries()) {
+    for (const other of writable.slice(index + 1)) {
+      if (ancestors.get(node.id).has(other.id) || ancestors.get(other.id).has(node.id)) continue;
+      if (node.scope_entries.some((entry) => other.scope_entries.some((target) => scopesIntersect(entry, target)))) {
+        invalidPlan(`${node.id} 与 ${other.id} 的 Scope 相交。`, 'SCOPE_OVERLAP');
+      }
+    }
+  }
+}
+
+export async function runDagNodes({
+  nodes,
+  maxConcurrent,
+  runNodeFn,
+  failFast = true,
+}) {
+  validateWorkerPlans(nodes, true);
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const remainingDeps = new Map(nodes.map((n) => [n.id, new Set(n.deps)]));
+  const dependents = new Map(nodes.map((n) => [n.id, []]));
+  for (const n of nodes) for (const d of remainingDeps.get(n.id)) dependents.get(d).push(n.id);
+
+  const limiter = new AimdConcurrencyLimiter(maxConcurrent);
+  const leaseTable = new PathLeaseTable();
+  const results = new Map();
+  let aborted = false;
+  let firstError;
+
+  const ready = nodes.filter((n) => remainingDeps.get(n.id).size === 0);
+  if (nodes.length > 0 && ready.length === 0) throw new Error('DAG 存在循环依赖，无法调度。');
+
+  await new Promise((resolveAll, rejectAll) => {
+    let active = 0;
+    const launch = (node) => {
+      active++;
+      limiter.run(async ({ onRateLimit }) => {
+        if (aborted || node.deps.some((id) => results.get(id)?.exit_code !== 0)) return { id: node.id, skipped: true, exit_code: 130 };
+        const mode = node.sandbox === 'read-only' ? 'read' : 'write';
+        const release = await leaseTable.acquire(node.scope, mode);
+        try {
+          return await runNodeFn(node, { onRateLimit });
+        } finally {
+          release();
+        }
+      }).then((res) => {
+        results.set(node.id, res);
+        active--;
+        if (res.exit_code !== 0 && failFast) aborted = true;
+        if (!aborted) {
+          for (const depId of dependents.get(node.id)) {
+            const set = remainingDeps.get(depId);
+            set.delete(node.id);
+            if (set.size === 0) launch(byId.get(depId));
+          }
+        }
+        if (active === 0) firstError ? rejectAll(firstError) : resolveAll();
+      }).catch((err) => {
+        aborted = true;
+        firstError ??= err;
+        active--;
+        if (active === 0) rejectAll(err);
+      });
+    };
+
+    if (ready.length === 0) return resolveAll();
+    for (const node of ready) launch(node);
+  });
+
+  return {
+    results: nodes.map((n) => results.get(n.id) || { id: n.id, exit_code: 130, skipped: true }),
+    peak_in_flight: limiter.peakInFlight,
+    backoff_events: limiter.backoffEvents,
+    final_window: limiter.window,
+  };
+}
+
+// ============================================================================
+// 5. 统一执行与流水线编排入口
+// ============================================================================
+
+export async function executeWorkerPool({
+  workers,
+  workDir,
+  task = null,
+  maxConcurrent = 10,
+  channel = 'auto',
+  gatewayUrl = 'http://127.0.0.1:3425',
+  codexBin = '',
+  codexHome = '',
+  timeoutSec = 900,
+  stallTimeoutSec = 120,
+  ttftTimeoutSec = 60,
+  quiet = false,
+  actionName = 'parallel',
+}) {
+  const nodes = workers.map((w, idx) => ({
+    id: w.id || w.label || `W${idx + 1}`,
+    agent: w.agent_preset?.name || 'worker',
+    channel: w.channel || channel,
+    spec: w.spec_file,
+    scope: w.scope_entries || [],
+    sandbox: w.logical_sandbox || 'read-only',
+    deps: w.deps || [],
+    worker: w,
+  }));
+
+  let sharedAppServerWs = '';
+  const needAppServer = nodes.some((n) => selectExecutionChannel({ channel: n.channel, sandbox: n.sandbox, agentName: n.agent, codexInfo: codexBin }) === 'app-server');
+  if (needAppServer && codexBin?.bin) {
+    ensureSlimCodexConfig(codexHome);
+    sharedAppServerWs = await acquireAppServerEndpoint(codexBin.bin);
+  }
+
+  const dagOut = await runDagNodes({
+    nodes,
+    maxConcurrent,
+    failFast: false,
+    runNodeFn: async (node, { onRateLimit }) => {
+      const w = node.worker;
+      const chosenChannel = selectExecutionChannel({
+        channel: node.channel,
+        sandbox: node.sandbox,
+        agentName: node.agent,
+        codexInfo: codexBin,
+      });
+
+      let res;
+      if (chosenChannel === 'http') {
+        res = await runDirectHttpWorker({
+          gatewayUrl,
+          model: w.effective_model === 'inherit' ? 'auto/gpt-6.3-astra' : w.effective_model,
+          effort: w.effective_effort,
+          serviceTier: w.service_tier,
+          instructions: w.agent_preset?.developer_instructions || '',
+          input: w.prompt_input,
+          workDir,
+          summaryFile: w.attempt_summary_file,
+          runLogFile: w.attempt_run_log_file,
+          sandbox: w.logical_sandbox,
+          allowedScope: w.scope_entries,
+          timeoutSec,
+          onRetry: onRateLimit,
+        });
+      } else {
+        const args = buildCodexArgs({
+          workDir,
+          sandbox: w.sandbox,
+          requireGit: w.require_git,
+          model: w.model_for_cli,
+          effortForCli: w.effective_effort,
+          subagentEffortForCli: w.effective_subagent_effort,
+          enableSubagentLimits: !w.no_subagents,
+          serviceTierForCli: w.service_tier,
+          ephemeral: w.ephemeral,
+          summaryFile: w.attempt_summary_file,
+          remoteWsUrl: chosenChannel === 'app-server' ? sharedAppServerWs : '',
+          ignoreUserConfig: chosenChannel === 'app-server' && !sharedAppServerWs,
+        });
+        res = await runCodexStreaming(codexBin.bin, args, {
+          cwd: workDir,
+          input: w.prompt_input,
+          runLogFile: w.attempt_run_log_file,
+          quiet,
+          sandbox: w.sandbox,
+          timeoutSec,
+          stallTimeoutSec,
+          ttftTimeoutSec,
+        });
+      }
+
+      recordWorkerTelemetry({
+        task_id: task?.task_id || '',
+        dir: workDir,
+        action: actionName,
+        worker_id: w.label,
+        subagent: w.agent_preset?.name || 'default',
+        model: w.effective_model,
+        effort: res.effort || w.effective_effort,
+        channel: res.channel || chosenChannel,
+        exit_code: res.exit_code,
+        duration_ms: res.duration_ms,
+        requests: res.telemetry?.requests || 0,
+        usage: res.telemetry?.usage || {},
+        rate_duration_ms: res.telemetry?.rate_duration_ms || 0,
+        cache_hit_pct: res.telemetry?.cache_hit_pct ?? null,
+        output_tokens_per_sec: res.telemetry?.output_tokens_per_sec ?? null,
+        requests_per_min: res.telemetry?.requests_per_min ?? null,
+      });
+
+      return {
+        label: w.label,
+        spec_file: w.spec_file,
+        channel: res.channel || chosenChannel,
+        model: w.effective_model,
+        effort: res.effort || w.effective_effort,
+        exit_code: res.exit_code,
+        duration_ms: res.duration_ms,
+        retries_429: res.retries_429 || 0,
+        summary_file: w.attempt_summary_file,
+        run_log_file: w.attempt_run_log_file,
+        telemetry: res.telemetry,
+        summary_preview: String(res.summary || '').slice(0, 600),
+      };
+    },
+  });
+
+  return dagOut;
+}
+
+export async function runPipelineCore({
+  task,
+  dag,
+  fallbackSpecs = [],
+  dryRun = false,
+  allowOverlap = false,
+  tier = 'L1',
+  autoFix = tier !== 'L0',
+  maxFixRounds = 2,
+  autoArchive = false,
+  concurrencyCfg,
+  resolveWorkerFn,
+  runVerifyFn,
+  runJudgeFn,
+  codexBin,
+  codexHome,
+}) {
+  const nodes = normalizeDagNodes(dag, fallbackSpecs, 'fast-coder');
+  if (tier !== 'L0' && !nodes.length) invalidPlan('施工流水线需要非空 DAG 或切片。');
+  const workers = tier === 'L0' ? [] : nodes.map((node, index) => {
+    const specFile = path.resolve(node.spec);
+    if (!isExistingFile(specFile)) invalidPlan(`切片不存在: ${specFile}`, 'SPEC_FILE_NOT_FOUND');
+    const worker = resolveWorkerFn({ ...node, label: `W${index + 1}`, specFile, attempt: task.attempt + 1 });
+    const scope = node.scope.length ? node.scope : worker.scope_entries;
+    if (!scope.length && worker.logical_sandbox !== 'read-only') invalidPlan(`可写节点 ${node.id} 缺少 Scope。`, 'SCOPE_EMPTY');
+    return { ...worker, id: node.id, deps: node.deps, channel: node.channel, scope_entries: scope };
+  });
+  validateWorkerPlans(workers, allowOverlap);
+  if (dryRun) return { ok: true, action: 'pipeline-dry-run', tier, auto_fix: autoFix, workers, exit_code: 0 };
+  function beginAttempt() {
+    updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
+    task = resolveTaskCore({ task: task.task_id }).task;
+  }
+  if (workers.length) {
+    const scopeUnion = workers.flatMap((worker) => worker.scope_entries);
+    if (scopeUnion.length > 0 && (!task.scope || task.scope.length === 0)) {
+      const expanded = scopeAddCore({ task: task.task_id, add: [...new Set(scopeUnion)].join(','), reason: 'pipeline 自动汇总切片 Scope' });
+      if (!expanded.ok) return expanded;
+    }
+    beginAttempt();
+    const poolRes = await executeWorkerPool({
+      workers,
+      workDir: task.workspace,
+      task,
+      maxConcurrent: concurrencyCfg.max_concurrent,
+      channel: concurrencyCfg.channel,
+      gatewayUrl: concurrencyCfg.gateway_url,
+      codexBin,
+      codexHome,
+      actionName: 'parallel',
+    });
+    if (poolRes.results.some((r) => r.exit_code !== 0)) {
+      return { ok: false, stage: 'parallel', exit_code: 1, ...poolRes };
+    }
+  }
+
+  let lastFingerprint = '';
+  let fixRounds = 0;
+  let inspectData = null;
+  let verifyRes = null;
+
+  while (true) {
+    inspectData = inspectTaskCore({ task: task.task_id });
+    if (!inspectData.ok || inspectData.task.execution_token !== task.execution_token) {
+      return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
+    }
+    const precheck = await runPreJudgeChecksAsync({ workspace: task.workspace, inspectSnapshot: inspectData, requireVerifyLog: false });
+    verifyRes = await runVerifyFn(task);
+    const latest = resolveTaskCore({ task: task.task_id });
+    if (!latest.ok || latest.task.execution_token !== task.execution_token) {
+      return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
+    }
+    const clean = precheck.ok && verifyRes.exit_code === 0 && !inspectData.scope_violations?.length && inspectData.zero_git_clean;
+    if (clean) break;
+
+    const normalize = (text) => String(text ?? '').trim().replace(/\x1b\[[0-9;]*m/g, '').replace(/\b\d+(?:\.\d+)?\s*(?:ms|seconds?)\b/gi, '<time>');
+    const failures = (verifyRes.steps || []).filter((step) => step.exit_code && !step.aborted)
+      .map((step) => [step.stage, step.command, step.exit_code, normalize(step.diagnostic)]);
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      precheck.blocking_issues?.map((issue) => [issue.code, issue.file, normalize(issue.message)]),
+      inspectData.scope_violations,
+      inspectData.changes_since_baseline.leaked_harness_files,
+      verifyRes.exit_code, verifyRes.code, normalize(verifyRes.message), failures,
+    ])).digest('hex');
+
+    if (!autoFix || fixRounds >= maxFixRounds || fingerprint === lastFingerprint) {
+      if (autoFix) updateTaskStatus({ task: task.task_id, phase: 'BLOCKED', fingerprint });
+      return {
+        ok: false,
+        stage: 'verify_circuit_break',
+        circuit_broken: fingerprint === lastFingerprint,
+        error_fingerprint: fingerprint,
+        fix_rounds: fixRounds,
+        precheck,
+        verify: verifyRes,
+        exit_code: 2,
+      };
+    }
+    lastFingerprint = fingerprint;
+    fixRounds++;
+    beginAttempt();
+    const fixSpec = path.join(LOGS_DIR, `${task.task_id}-${task.execution_token}-autofix-r${fixRounds}.md`);
+    writeUtf8(fixSpec, [
+      `# ${task.task_id} 自动修复 R${fixRounds}`, '## Scope',
+      ...inspectData.effective_scope.map((entry) => `- \`${entry}\``),
+      '## 验证失败', JSON.stringify({ failures, issues: precheck.blocking_issues, message: verifyRes.message, violations: inspectData.scope_violations }),
+    ].join('\n'));
+    const fixWorker = resolveWorkerFn({ label: `F${fixRounds}`, agent: 'auto-fixer', specFile: fixSpec, attempt: task.attempt });
+    const fixRes = await executeWorkerPool({
+      workers: [fixWorker],
+      workDir: task.workspace,
+      task,
+      maxConcurrent: 1,
+      channel: concurrencyCfg.channel,
+      gatewayUrl: concurrencyCfg.gateway_url,
+      codexBin,
+      codexHome,
+      actionName: 'parallel',
+    });
+    if (fixRes.results[0]?.exit_code !== 0) return { ok: false, stage: 'auto_fix_failed', fix_rounds: fixRounds, exit_code: 1 };
+  }
+
+  const current = inspectTaskCore({ task: task.task_id });
+  if (!current.ok || current.task.execution_token !== task.execution_token || current.workspace_revision !== inspectData.workspace_revision) {
+    return { ok: false, stage: 'verify_revision_drift', code: 'VERIFY_REVISION_MISMATCH', exit_code: 2 };
+  }
+  const judge = runJudgeFn ? await runJudgeFn(task) : null;
+  if (judge && !judge.ok) return { ok: false, stage: 'judge_failed', judge, code: judge.code, exit_code: judge.exit_code || 3 };
+  const reviewed = inspectTaskCore({ task: task.task_id });
+  if (!reviewed.ok || reviewed.task.execution_token !== task.execution_token || reviewed.workspace_revision !== inspectData.workspace_revision) {
+    return { ok: false, stage: 'judge_revision_drift', code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
+  }
+  const archiveRes = autoArchive ? archiveTaskCore({ task: task.task_id }) : null;
+  if (archiveRes && !archiveRes.ok) return { ...archiveRes, stage: 'archive_failed', archive: archiveRes };
+  return { ok: true, stage: 'done', fix_rounds: fixRounds, verify: verifyRes, judge, ...(archiveRes ? { archive: archiveRes } : {}), exit_code: 0 };
+}

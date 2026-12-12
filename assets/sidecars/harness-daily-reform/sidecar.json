@@ -1,0 +1,22 @@
+{
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ=Asia/Shanghai 0 21 * * *",
+    "agentapi",
+    "new-conversation",
+    "--",
+    "[HARNESS_DAILY_AUDIT] 请使用简体中文执行每日 Harness 巡检与待审改革提案汇总：\n1. 先运行采集命令：`node \"{{CONTROL_ROOT}}\\scripts\\audit-digest.mjs\" --prepare`。\n2. 若返回的 JSON 中 `has_updates` 为 `false`，直接简短汇报“【跳过】今日无新增 Harness 会话或任务变更。”并结束，严禁编造建议或写入空报告。\n3. 若 `has_updates` 为 `true`，基于返回的 `matched_conversations`、`changed_tasks` 与 `stale_active_tasks`（必要时仅点读 `{{CONTROL_ROOT}}\\runtime` 或 `{{BRAIN_DIR}}` 中异常片段及 `{{CONTROL_ROOT}}\\runtime\\LESSONS-GLOBAL.md`），遵循「优先删除而非简化，简化而非优化」原则提出最多 3 条带证据的改革建议（每条必须绑定具体的 `conversation_id` 或 `task_id`、实际摩擦计数与具体改法），并顺带列出超 24h 的僵尸活动单和可去重经验条目。若 `telemetry_summary.record_count` 大于 0，在报告顶部摘要附一行效率指标，列出总调用次数 `record_count`、裁判通过率 `judge_pass_rate_pct`、平均任务轮次 `avg_attempts`、未缓存输入/已缓存/输出（`uncached_input_m`、`cached_input_m`、`output_m`，单位均为 M）及加权缓存命中率 `cache_hit_pct`。\n4. 严禁修改 `{{KIT_ROOT}}` 源码、严禁运行 `deploy.ps1` 或改动业务代码；仅将完整提案写入 返回的 `report_path`，在报告中写入 `<!-- audit-batch <batch_id> -->`（代入本批次 ID）。确认报告落盘后执行 `node \"{{CONTROL_ROOT}}\\scripts\\audit-digest.mjs\" --ack <batch_id>`，并在最后以简明列表呈现待人工审核。"
+  ],
+  "restart_policy": "always",
+  "display_name": "每日 Harness 改革提案",
+  "description": "每天 21:00 (Asia/Shanghai) 自动增量采集调用过 Harness 技能的会话与本地任务单状态，生成带证据的待审改革提案（无新增则静默跳过）。",
+  "agent_permissions": {
+    "access_grants": [
+      "command(node {{CONTROL_ROOT}}\\scripts\\audit-digest.mjs)",
+      "read_file({{CONTROL_ROOT}}\\scripts)",
+      "read_file({{CONTROL_ROOT}}\\runtime)",
+      "read_file({{BRAIN_DIR}})",
+      "write_file({{CONTROL_ROOT}}\\runtime)"
+    ]
+  }
+}
