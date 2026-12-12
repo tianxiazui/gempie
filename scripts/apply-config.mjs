@@ -539,9 +539,18 @@ export function ensureCodexHooksMatcher(hooksJsonPath, controlRoot = CONTROL_ROO
       const actual = path.resolve(m[1]);
       return process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected;
     };
+    const isLegacyOwned = (e) => {
+      if (e?.hooks?.length !== 1 || e.hooks[0]?.type !== 'command') return false;
+      const m = /^node\s+"([^"]+)"(?:\s+--cli)?$/i.exec(e.hooks[0].command || '');
+      if (!m) return false;
+      const p = path.resolve(m[1]);
+      return p.toLowerCase() !== expected.toLowerCase() &&
+        /[\\/]\.magpie-harness[\\/]hooks[\\/](?:session-start|before-tool(?:-guard)?|after-tool-check)\.js$/i.test(p);
+    };
     const deduped = [], seen = new Set();
     let mod = false;
     for (const orig of container[key]) {
+      if (isLegacyOwned(orig)) { mod = true; continue; }
       if (!isOwned(orig)) { deduped.push(orig); continue; }
       const entry = requireMatcher && !orig.matcher?.trim() ? (mod = true, { ...orig, matcher }) : orig;
       const sig = JSON.stringify(canonicalizeJson(entry));
