@@ -8,11 +8,12 @@
 |---|---|---|---|
 | 探查 | `file-searcher` | `auto/gpt-6.1-terra` | 只读符号与行号锚点定位 |
 | 规划 | `system-architect` | `auto/gpt-6.3-astra` | 跨模块一级契约架构划分 |
-| 极速施工 | `fast-coder` | `auto/gpt-6.3-astra` (`codex-worker` 默认 `medium`) | 单切片 `≤1` 个主文件（至多 `2` 个文件）、净改 `≤150` 行、Spec `≤3KB` 的原子微切片 |
+| 极速施工 | `fast-coder` | `auto/gpt-6.3-astra` (`codex-worker` 默认 `medium`) | 推荐单切片 1 个主文件（至多 `2` 个文件）、净改 `30–120` 行（上限 `150` 行）、Spec `≤3KB` 的原子微切片；优先 `nodes` + 精确 `deps` |
 | 原地自愈 | `auto-fixer` | `auto/gpt-6.3-astra` (`codex-worker` 默认 `medium`) | 门禁/单测/扣分项秒级最小补丁 |
 | 深度施工 | `backend-dev` / `frontend-dev` | `auto/gpt-6.3-astra` | L2 复杂核心算法与重度状态重构 |
 | 快审裁判 | `contract-checker` | `auto/gpt-6.2-sol` | L1 Diff-Only 只读异构快审 |
-| 深度裁判 | `backend-code-reviewer` / `frontend-code-reviewer` / `frontend-visual-reviewer` | `auto/gpt-6.3-astra` | L2 全量/前端视觉异构裁判 |
+| 代码评审 | `backend-code-reviewer` / `frontend-code-reviewer` | `auto/gpt-6.2-sol` | L2 按范围选择，混合范围由两个角色分别评审 |
+| 视觉评审 | `frontend-visual-reviewer` | `auto/gpt-6.3-astra` | 单独检查运行界面 |
 
 ## 流水线与常用命令
 
@@ -28,8 +29,8 @@
 ## 并发与环境变量配置
 
 - **Magpie / Codex 环境变量**：支持在 `~/.codex/config.toml` 的 `[shell_environment_policy.set]` 或系统环境变量中配置：
-  - `GEMPIE_MAX_CONCURRENT`：默认并发上限 `10`（允许范围 `1..150`），优先级：`--max-concurrent` > 进程环境变量 > `config.toml` > 默认 `10`。
-  - `GEMPIE_CHANNEL`：`auto`（默认，只读/轻量切片直连 Responses HTTP 协程池，重型任务走 `app-server`/轻量 `exec`）、`http`、`app-server`、`exec`。
+  - `GEMPIE_MAX_CONCURRENT`：默认并发上限 `10`（允许范围 `1..150`），优先级：`--max-concurrent` > 进程环境变量 > `config.toml` > 默认 `10`。未显式传入 `--max-concurrent` 时，批次内有 3 个 Luna 节点时最多并发 2 路，有 4 个及以上 Luna 节点时最多并发 3 路。
+  - `GEMPIE_CHANNEL`：`auto`（默认：只读节点及 Concrete Scope `≤ 2` 文件且总大小 `≤ 48 KiB` 的轻量写节点直连 `http` 通道，自动注入 Scope 文件原文与只读探查工具；超限、通配符或重型节点走 `app-server` / `exec` 通道）、`http`、`app-server`、`exec`。
   - `GEMPIE_GATEWAY_URL`：默认自动读取 `~/.config/magpie/gateway.json`（回退 `http://127.0.0.1:3425`）。
 
 ## 思考强度、速度与超时

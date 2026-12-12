@@ -10,9 +10,9 @@ import {
   getHarnessPaths,
   inspectTaskCore,
   isExistingFile,
+  isLunaModel,
   normalizeRelPath,
   readUtf8,
-  sha256Text,
   writeUtf8,
 } from './harness-lib.mjs';
 import { archiveTaskCore, scopeAddCore, updateTaskStatus } from './handoff.mjs';
@@ -21,6 +21,7 @@ import {
   acquireAppServerEndpoint,
   buildCodexArgs,
   ensureSlimCodexConfig,
+  parseJudgeEvidence,
   recordWorkerTelemetry,
   runCodexStreaming,
   runDirectHttpWorker,
@@ -181,20 +182,32 @@ export class AimdConcurrencyLimiter {
 }
 
 // ============================================================================
-// 3. NTFS Hardlink Overlay：Zero-Git 目录零拷贝沙箱与 CAS 原子回写
+// 3. 独立工作副本与基线校验
 // ============================================================================
+
+function uniqueOverlayPaths(workDir, scopeFiles) {
+  const paths = new Map();
+  const root = path.resolve(workDir);
+  for (const rel of scopeFiles) {
+    const cleanRel = path.relative(root, path.resolve(root, normalizeRelPath(rel))).replace(/\\/g, '/');
+    if (!cleanRel || cleanRel === '..' || cleanRel.startsWith('../')) continue;
+    const abs = path.resolve(root, cleanRel);
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (!paths.has(key)) paths.set(key, cleanRel);
+  }
+  return paths;
+}
 
 export function createHardlinkOverlay(workDir, scopeFiles = []) {
   const overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-overlay-'));
   const baseHashes = new Map();
-  for (const rel of scopeFiles) {
-    const cleanRel = normalizeRelPath(rel);
+  for (const [key, cleanRel] of uniqueOverlayPaths(workDir, scopeFiles)) {
     const src = path.resolve(workDir, cleanRel);
     const dst = path.resolve(overlayDir, cleanRel);
     if (!isExistingFile(src)) continue;
     ensureDir(path.dirname(dst));
-    baseHashes.set(cleanRel, sha256Text(readUtf8(src)));
-    try { fs.linkSync(src, dst); } catch { fs.copyFileSync(src, dst); }
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+    baseHashes.set(key, createHash('sha256').update(fs.readFileSync(dst)).digest('hex'));
   }
   return {
     overlayDir,
@@ -207,16 +220,13 @@ export function createHardlinkOverlay(workDir, scopeFiles = []) {
 
 export function commitHardlinkOverlay(workDir, overlay, scopeFiles = []) {
   const committed = [];
-  for (const rel of scopeFiles) {
-    const cleanRel = normalizeRelPath(rel);
+  for (const [key, cleanRel] of uniqueOverlayPaths(workDir, scopeFiles)) {
     const dst = path.resolve(workDir, cleanRel);
     const staged = path.resolve(overlay.overlayDir, cleanRel);
     if (!isExistingFile(staged)) continue;
-    const expectedBase = overlay.baseHashes.get(cleanRel);
-    if (expectedBase !== undefined && isExistingFile(dst)) {
-      const currentBase = sha256Text(readUtf8(dst));
-      if (currentBase !== expectedBase) throw new Error(`OVERLAY_CAS_CONFLICT: ${cleanRel} 基线已漂移`);
-    }
+    const expectedBase = overlay.baseHashes.get(key);
+    const currentBase = isExistingFile(dst) ? createHash('sha256').update(fs.readFileSync(dst)).digest('hex') : undefined;
+    if (currentBase !== expectedBase) throw new Error(`OVERLAY_CAS_CONFLICT: ${cleanRel} 基线已漂移`);
     ensureDir(path.dirname(dst));
     fs.copyFileSync(staged, dst);
     committed.push(cleanRel);
@@ -304,6 +314,35 @@ export function validateWorkerPlans(nodes, allowOverlap = false) {
   }
 }
 
+export function planWorkerBatches(workers, config, allowCoarseSlice) {
+  const warnings = [];
+  const batches = new Map();
+  for (const worker of workers) {
+    const key = JSON.stringify([...worker.deps].sort());
+    if (!batches.has(key)) batches.set(key, []);
+    batches.get(key).push(worker);
+    const agent = worker.agent_preset?.name;
+    if (worker.logical_sandbox === 'read-only' || (agent && agent !== 'fast-coder')) continue;
+    const files = new Set(worker.scope_entries.map(normalizeScopeToken)).size;
+    const bytes = fs.statSync(worker.spec_file).size;
+    if (files >= 2 || bytes >= 3072) {
+      warnings.push({ id: worker.id, scope_count: files, spec_bytes: bytes, too_coarse: files > 2 || bytes > 3072 });
+    }
+  }
+  if (!allowCoarseSlice && warnings.some((warning) => warning.too_coarse)) {
+    return { ok: false, exit_code: 2, code: 'SLICE_TOO_COARSE', message: '微切片最多允许 2 个文件、3 KiB 规格正文。', slice_warnings: warnings };
+  }
+  const configured = config.max_concurrent;
+  let maximum = 0;
+  for (const batch of batches.values()) {
+    const luna = batch.filter((worker) => isLunaModel(worker.effective_model)).length;
+    const limit = config.max_concurrent_source === 'cli:--max-concurrent' || luna < 3 ? configured : Math.min(configured, luna === 3 ? 2 : 3);
+    for (const worker of batch) worker.batch_limit = limit;
+    maximum = Math.max(maximum, limit);
+  }
+  return { max_concurrent: Math.min(maximum, workers.length), slice_warnings: warnings };
+}
+
 export async function runDagNodes({
   nodes,
   maxConcurrent,
@@ -317,6 +356,7 @@ export async function runDagNodes({
   for (const n of nodes) for (const d of remainingDeps.get(n.id)) dependents.get(d).push(n.id);
 
   const limiter = new AimdConcurrencyLimiter(maxConcurrent);
+  const batchLimiters = new Map();
   const leaseTable = new PathLeaseTable();
   const results = new Map();
   let aborted = false;
@@ -329,7 +369,7 @@ export async function runDagNodes({
     let active = 0;
     const launch = (node) => {
       active++;
-      limiter.run(async ({ onRateLimit }) => {
+      const execute = () => limiter.run(async ({ onRateLimit }) => {
         if (aborted || node.deps.some((id) => results.get(id)?.exit_code !== 0)) return { id: node.id, skipped: true, exit_code: 130 };
         const mode = node.sandbox === 'read-only' ? 'read' : 'write';
         const release = await leaseTable.acquire(node.scope, mode);
@@ -338,7 +378,14 @@ export async function runDagNodes({
         } finally {
           release();
         }
-      }).then((res) => {
+      });
+      let batch;
+      if (node.worker?.batch_limit < maxConcurrent) {
+        const key = JSON.stringify([...node.deps].sort());
+        if (!batchLimiters.has(key)) batchLimiters.set(key, new AimdConcurrencyLimiter(node.worker.batch_limit));
+        batch = batchLimiters.get(key);
+      }
+      (batch ? batch.run(execute) : execute()).then((res) => {
         results.set(node.id, res);
         active--;
         if (res.exit_code !== 0 && failFast) aborted = true;
@@ -400,11 +447,29 @@ export async function executeWorkerPool({
     worker: w,
   }));
 
-  let sharedAppServerWs = '';
-  const needAppServer = nodes.some((n) => selectExecutionChannel({ channel: n.channel, sandbox: n.sandbox, agentName: n.agent, codexInfo: codexBin }) === 'app-server');
-  if (needAppServer && codexBin?.bin) {
+  const nodeChannels = new Map(nodes.map((n) => [n.id, selectExecutionChannel({
+    channel: n.channel,
+    sandbox: n.sandbox,
+    agentName: n.agent,
+    codexInfo: codexBin,
+    workDir,
+    scopeEntries: n.scope,
+  })]));
+
+  const appServerEndpoints = new Map();
+  const neededSandboxes = new Set();
+  for (const n of nodes) {
+    const ch = nodeChannels.get(n.id);
+    if (ch === 'app-server' || (n.channel === 'auto' && n.sandbox !== 'read-only' && !codexBin?.is_override)) {
+      neededSandboxes.add(n.worker.sandbox || 'workspace-write');
+    }
+  }
+  if (neededSandboxes.size > 0 && codexBin?.bin && nodes.some((n) => nodeChannels.get(n.id) === 'app-server')) {
     ensureSlimCodexConfig(codexHome);
-    sharedAppServerWs = await acquireAppServerEndpoint(codexBin.bin);
+    for (const sb of neededSandboxes) {
+      const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: sb });
+      if (ws) appServerEndpoints.set(sb, ws);
+    }
   }
 
   const dagOut = await runDagNodes({
@@ -413,12 +478,42 @@ export async function executeWorkerPool({
     failFast: false,
     runNodeFn: async (node, { onRateLimit }) => {
       const w = node.worker;
-      const chosenChannel = selectExecutionChannel({
-        channel: node.channel,
-        sandbox: node.sandbox,
-        agentName: node.agent,
-        codexInfo: codexBin,
-      });
+      const chosenChannel = nodeChannels.get(node.id);
+      const runCliWithChannel = async (useAppServer) => {
+        let remoteWsUrl = '';
+        if (useAppServer && codexBin?.bin) {
+          if (!appServerEndpoints.has(w.sandbox)) {
+            ensureSlimCodexConfig(codexHome);
+            const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: w.sandbox });
+            if (ws) appServerEndpoints.set(w.sandbox, ws);
+          }
+          remoteWsUrl = appServerEndpoints.get(w.sandbox) || '';
+        }
+        const args = buildCodexArgs({
+          workDir,
+          sandbox: w.sandbox,
+          requireGit: w.require_git,
+          model: w.model_for_cli,
+          effortForCli: w.effective_effort,
+          subagentEffortForCli: w.effective_subagent_effort,
+          enableSubagentLimits: !w.no_subagents,
+          serviceTierForCli: w.service_tier,
+          ephemeral: w.ephemeral,
+          summaryFile: w.attempt_summary_file,
+          remoteWsUrl,
+          ignoreUserConfig: false,
+        });
+        return runCodexStreaming(codexBin.bin, args, {
+          cwd: workDir,
+          input: [w.agent_preset?.developer_instructions, w.prompt_input].filter(Boolean).join('\n\n'),
+          runLogFile: w.attempt_run_log_file,
+          quiet,
+          sandbox: w.sandbox,
+          timeoutSec,
+          stallTimeoutSec,
+          ttftTimeoutSec,
+        });
+      };
 
       let res;
       if (chosenChannel === 'http') {
@@ -437,34 +532,20 @@ export async function executeWorkerPool({
           timeoutSec,
           onRetry: onRateLimit,
         });
+        if (node.channel === 'auto' && w.logical_sandbox !== 'read-only' &&
+            res.exit_code === 2 && /HTTP 补丁无效/.test(res.summary || '') && codexBin?.bin) {
+          res = await runCliWithChannel(!codexBin?.is_override);
+        }
       } else {
-        const args = buildCodexArgs({
-          workDir,
-          sandbox: w.sandbox,
-          requireGit: w.require_git,
-          model: w.model_for_cli,
-          effortForCli: w.effective_effort,
-          subagentEffortForCli: w.effective_subagent_effort,
-          enableSubagentLimits: !w.no_subagents,
-          serviceTierForCli: w.service_tier,
-          ephemeral: w.ephemeral,
-          summaryFile: w.attempt_summary_file,
-          remoteWsUrl: chosenChannel === 'app-server' ? sharedAppServerWs : '',
-          ignoreUserConfig: chosenChannel === 'app-server' && !sharedAppServerWs,
-        });
-        res = await runCodexStreaming(codexBin.bin, args, {
-          cwd: workDir,
-          input: w.prompt_input,
-          runLogFile: w.attempt_run_log_file,
-          quiet,
-          sandbox: w.sandbox,
-          timeoutSec,
-          stallTimeoutSec,
-          ttftTimeoutSec,
-        });
+        res = await runCliWithChannel(chosenChannel === 'app-server');
       }
 
+      const judgeFields = actionName === 'judge' ? {
+        judge_passed: res.exit_code === 0 && isExistingFile(w.attempt_summary_file) &&
+          parseJudgeEvidence(readUtf8(w.attempt_summary_file)).passed,
+      } : {};
       recordWorkerTelemetry({
+        ...judgeFields,
         task_id: task?.task_id || '',
         dir: workDir,
         action: actionName,
@@ -484,6 +565,7 @@ export async function executeWorkerPool({
       });
 
       return {
+        ...judgeFields,
         label: w.label,
         spec_file: w.spec_file,
         channel: res.channel || chosenChannel,
@@ -509,6 +591,7 @@ export async function runPipelineCore({
   fallbackSpecs = [],
   dryRun = false,
   allowOverlap = false,
+  allowCoarseSlice = false,
   tier = 'L1',
   autoFix = tier !== 'L0',
   maxFixRounds = 2,
@@ -531,7 +614,9 @@ export async function runPipelineCore({
     return { ...worker, id: node.id, deps: node.deps, channel: node.channel, scope_entries: scope };
   });
   validateWorkerPlans(workers, allowOverlap);
-  if (dryRun) return { ok: true, action: 'pipeline-dry-run', tier, auto_fix: autoFix, workers, exit_code: 0 };
+  const plan = planWorkerBatches(workers, concurrencyCfg, allowCoarseSlice);
+  if (plan.code) return plan;
+  if (dryRun) return { ok: true, action: 'pipeline-dry-run', tier, auto_fix: autoFix, workers, ...plan, exit_code: 0 };
   function beginAttempt() {
     updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
     task = resolveTaskCore({ task: task.task_id }).task;
@@ -547,7 +632,7 @@ export async function runPipelineCore({
       workers,
       workDir: task.workspace,
       task,
-      maxConcurrent: concurrencyCfg.max_concurrent,
+      maxConcurrent: plan.max_concurrent,
       channel: concurrencyCfg.channel,
       gatewayUrl: concurrencyCfg.gateway_url,
       codexBin,
@@ -555,7 +640,7 @@ export async function runPipelineCore({
       actionName: 'parallel',
     });
     if (poolRes.results.some((r) => r.exit_code !== 0)) {
-      return { ok: false, stage: 'parallel', exit_code: 1, ...poolRes };
+      return { ok: false, stage: 'parallel', exit_code: 1, ...plan, ...poolRes };
     }
   }
 
@@ -637,5 +722,5 @@ export async function runPipelineCore({
   }
   const archiveRes = autoArchive ? archiveTaskCore({ task: task.task_id }) : null;
   if (archiveRes && !archiveRes.ok) return { ...archiveRes, stage: 'archive_failed', archive: archiveRes };
-  return { ok: true, stage: 'done', fix_rounds: fixRounds, verify: verifyRes, judge, ...(archiveRes ? { archive: archiveRes } : {}), exit_code: 0 };
+  return { ok: true, stage: 'done', ...plan, fix_rounds: fixRounds, verify: verifyRes, judge, ...(archiveRes ? { archive: archiveRes } : {}), exit_code: 0 };
 }

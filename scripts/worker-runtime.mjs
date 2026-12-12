@@ -19,6 +19,7 @@ import {
   normalizeDirKey,
   normalizeRelPath,
   parseCodexAgentToml,
+  parseJudgeEvidenceText,
   parseTomlTable,
   readJsonSafe,
   readMagpieLibrarySubagentModels,
@@ -58,7 +59,31 @@ export function findPathExecutable(cmdName, { noCache = false } = {}) {
   return found;
 }
 
-export const hasRipgrepInstalled = ({ noCache = false } = {}) => Boolean(findPathExecutable('rg', { noCache }));
+export function findRipgrepBinary({ noCache = false, controlRoot } = {}) {
+  const pathHit = findPathExecutable('rg', { noCache });
+  if (pathHit) return pathHit;
+  const root = controlRoot || getHarnessPaths().CONTROL_ROOT;
+  const exeName = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  const managed = path.join(path.resolve(root), 'bin', exeName);
+  return isExistingFile(managed) ? managed : null;
+}
+
+export const hasRipgrepInstalled = (opts = {}) => Boolean(findRipgrepBinary(opts));
+
+export function buildChildEnvWithManagedBin(baseEnv = process.env, controlRoot = getHarnessPaths().CONTROL_ROOT) {
+  const env = { ...baseEnv };
+  const binDir = path.join(path.resolve(controlRoot), 'bin');
+  if (!fs.existsSync(binDir)) return env;
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || (process.platform === 'win32' ? 'Path' : 'PATH');
+  const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const targetNorm = norm(binDir);
+  const existing = String(env[pathKey] || '')
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter((d) => d && norm(d.replace(/^"(.*)"$/, '$1')) !== targetNorm);
+  env[pathKey] = [binDir, ...existing].join(path.delimiter);
+  return env;
+}
 
 export function probeMagpieCodex({ noCache = false } = {}) {
   const empty = { detected: false, magpie_bin: null, codex_home: null, agents_dir: null, sessions_dir: null, data_dir: null, source: 'none' };
@@ -220,7 +245,7 @@ export function loadMagpieAgentPresets(codexHome, catalogSlugs = new Set()) {
     }
     byName.set(name, {
       name, file: full, ext, model: effectiveModel, model_source: modelSource,
-      developer_instructions: devInstr, sandbox_mode: sandboxMode || null,
+      developer_instructions: devInstr || byName.get(name)?.developer_instructions || libEntry?.prompt || '', sandbox_mode: sandboxMode || null,
       healthy: warnings.length === 0, warnings,
     });
   }
@@ -257,7 +282,8 @@ export function resolveEffectiveWorkerConfig({
   const rawSubEffort = subagentEffortOverride === 'inherit' ? configSubagentEffort : (subagentEffortOverride || 'medium');
   const effectiveSubagentEffort = enforceLunaMaxEffort(effectiveModel, rawSubEffort);
   const configuredServiceTier = serviceTierOverride || (lunaForcedMax ? 'priority' : '');
-  const sandboxLockedByAgent = Boolean(agentPreset?.sandbox_mode && agentPreset.sandbox_mode === 'read-only');
+  const sandboxLockedByAgent = agentPreset?.sandbox_mode === 'read-only' ||
+    ['file-searcher', 'system-architect', 'contract-checker', 'backend-code-reviewer', 'frontend-code-reviewer', 'frontend-visual-reviewer'].includes(agentPreset?.name);
   const logicalSandbox = sandboxLockedByAgent ? 'read-only' : sandbox;
   return {
     effectiveModel,
@@ -286,16 +312,8 @@ export function detectWindowsSandboxMode(codexHome) {
 }
 
 export function parseJudgeEvidence(text) {
-  const src = String(text || '');
-  const m = src.match(/(?:独立裁判结论|裁判结论)\s*[:：]\s*[\*`]*\s*(PASS|IMPL_FIX|ARCH_MISMATCH|EVIDENCE_ONLY)\b/i);
-  const decision = m ? m[1].toUpperCase() : null;
-  const scores = [
-    /(?:需求贴合与\s*Scope\s*纯净度|Correctness\s*&\s*Scope\s*Purity)[^\r\n]{0,120}?(\d+)\s*\/\s*5/i,
-    /(?:边界与异常完备性|Anti-Defensiveness\s*&\s*Edge\s*Cases)[^\r\n]{0,120}?(\d+)\s*\/\s*5/i,
-    /(?:架构契约一致性|Architecture\s*&\s*Contract\s*Consistency)[^\r\n]{0,120}?(\d+)\s*\/\s*5/i,
-    /(?:可运行证据完整度(?:与视觉\/UX表现)?|Verification\s*&\s*Visual\/UX\s*Polish)[^\r\n]{0,120}?(\d+)\s*\/\s*5/i,
-  ].map((re) => { const x = src.match(re); return x ? Number.parseInt(x[1], 10) : null; });
-  return { decision, scores, passed: decision === 'PASS' && scores.every((s) => Number.isInteger(s) && s >= 4) };
+  const { decision, scores, validCore } = parseJudgeEvidenceText(text);
+  return { decision, scores, passed: validCore };
 }
 
 function addUsage(target, usage) {
@@ -432,6 +450,74 @@ const READONLY_HTTP_TOOLS = [
   },
 ];
 
+export const HTTP_WRITE_MAX_FILES = 2;
+export const HTTP_WRITE_MAX_BYTES = 48 * 1024;
+
+export function inspectHttpWriteScope(workDir, allowedScope = [], { maxFiles = HTTP_WRITE_MAX_FILES, maxTotalBytes = HTTP_WRITE_MAX_BYTES } = {}) {
+  if (!workDir || !Array.isArray(allowedScope) || allowedScope.length === 0) {
+    return { eligible: false, reason: 'empty_scope', files: [], totalBytes: 0 };
+  }
+  const seen = new Set();
+  const files = [];
+  let totalBytes = 0;
+
+  for (const rawEntry of allowedScope) {
+    const entry = String(rawEntry || '').trim();
+    if (!entry) continue;
+    if (/[*?[\]]/.test(entry) || entry.endsWith('/') || entry.endsWith('\\')) {
+      return { eligible: false, reason: 'glob_or_dir', files: [], totalBytes: 0 };
+    }
+    let resolved;
+    try {
+      resolved = safeResolveInWorkspace(workDir, entry);
+    } catch {
+      return { eligible: false, reason: 'invalid_target', files: [], totalBytes: 0 };
+    }
+    const dedupeKey = normalizeDirKey(resolved.abs);
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const stat = fs.lstatSync(resolved.abs, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) {
+      return { eligible: false, reason: 'invalid_target', files: [], totalBytes: 0 };
+    }
+    if (stat) {
+      const buf = fs.readFileSync(resolved.abs);
+      if (buf.subarray(0, 8192).includes(0)) {
+        return { eligible: false, reason: 'binary_file', files: [], totalBytes: 0 };
+      }
+      totalBytes += buf.length;
+      if (files.length + 1 > maxFiles || totalBytes > maxTotalBytes) {
+        return { eligible: false, reason: 'exceeds_budget', files: [], totalBytes };
+      }
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      files.push({ rel: resolved.rel, exists: true, bytes: buf.length, sha256, content: buf.toString('utf8') });
+    } else {
+      if (files.length + 1 > maxFiles) {
+        return { eligible: false, reason: 'exceeds_budget', files: [], totalBytes };
+      }
+      files.push({ rel: resolved.rel, exists: false, bytes: 0, sha256: '', content: '' });
+    }
+  }
+  if (!files.length) return { eligible: false, reason: 'empty_scope', files: [], totalBytes: 0 };
+  return { eligible: true, reason: 'ok', files, totalBytes };
+}
+
+export function formatHttpScopeContext(scopeInfo) {
+  if (!scopeInfo?.eligible || !Array.isArray(scopeInfo.files) || scopeInfo.files.length === 0) return '';
+  const blocks = scopeInfo.files.map((f) => [
+    `<<<FILE_START path="${f.rel}" status="${f.exists ? 'existing' : 'new'}" sha256="${f.sha256}">>>`,
+    f.content,
+    '<<<FILE_END>>>',
+  ].join('\n'));
+  return [
+    '<scope_files>',
+    '以下是允许修改的 Scope 文件当前内容。返回 JSON 补丁时仅包含需要修改或新建的文件，每个文件的 content 必须为完整文件内容，可附带 expected_sha256。',
+    ...blocks,
+    '</scope_files>',
+  ].join('\n');
+}
+
 function extractResponseText(resp) {
   if (typeof resp?.output_text === 'string' && resp.output_text) return resp.output_text;
   const parts = [];
@@ -446,6 +532,7 @@ function extractResponseText(resp) {
 export function applyStructuredEdits(workDir, edits, allowedScope = []) {
   const targets = new Set();
   const changes = edits.map((edit) => {
+    if (typeof edit?.path !== 'string' || !edit.path.trim()) throw new Error('HTTP 补丁缺少有效路径');
     const { abs, rel } = safeResolveInWorkspace(workDir, edit.path);
     const key = normalizeDirKey(abs);
     if (!rel || typeof edit.content !== 'string' || targets.has(key)) throw new Error(`HTTP 补丁路径重复或内容无效: ${rel}`);
@@ -462,7 +549,8 @@ export function applyStructuredEdits(workDir, edits, allowedScope = []) {
     }
     const temporary = `${abs}.${crypto.randomUUID()}`;
     return { abs, rel, previous, nextText, mode: stat?.mode, temporary, backup: `${temporary}.bak` };
-  });
+  }).filter(({ previous, nextText }) => !previous?.equals(Buffer.from(nextText)));
+  if (!changes.length) throw new Error('HTTP 补丁没有实际变更');
   const committed = [];
   try {
     for (const change of changes) {
@@ -501,6 +589,30 @@ export function applyStructuredEdits(workDir, edits, allowedScope = []) {
   return changes.map((change) => change.rel);
 }
 
+function extractHttpPatchJson(text) {
+  const firstFence = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$/m.exec(text);
+  if (!firstFence) return text;
+  if (!/^json[ \t]*$/i.test(firstFence[2])) throw new Error('HTTP 补丁包含多个代码块或非 JSON 代码块');
+
+  const openings = [...text.matchAll(/^[ ]{0,3}(`{3,}|~{3,})json[ \t]*$/gim)];
+  if (openings.length > 1) throw new Error('HTTP 补丁包含多个 JSON 代码块');
+
+  const [opening] = openings;
+  const fence = opening[1];
+  const body = text.slice(opening.index + opening[0].length);
+  const closingRe = new RegExp(`^[ ]{0,3}${fence[0]}{${fence.length}}[ \\t]*$`, 'gm');
+  let end = -1;
+  let closingLen = 0;
+  for (const closing of body.matchAll(closingRe)) {
+    end = closing.index;
+    closingLen = closing[0].length;
+  }
+  if (end < 0) throw new Error('HTTP 补丁的 JSON 代码块未闭合');
+  const trailing = body.slice(end + closingLen);
+  if (/^[ ]{0,3}(?:`{3,}|~{3,})/m.test(trailing)) throw new Error('HTTP 补丁包含多个 JSON 代码块');
+  return body.slice(0, end);
+}
+
 export async function runDirectHttpWorker({
   gatewayUrl,
   model,
@@ -533,6 +645,26 @@ export async function runDirectHttpWorker({
 
   ensureDir(path.dirname(runLogFile));
   const writeLog = (line) => fs.appendFileSync(runLogFile, `${line}\n`, 'utf8');
+  const writable = sandbox !== 'read-only';
+  if (writable && workDir && Array.isArray(allowedScope) && allowedScope.length > 0 && typeof convInput === 'string') {
+    const scopeInfo = inspectHttpWriteScope(workDir, allowedScope);
+    if (scopeInfo.eligible) {
+      const scopeContext = formatHttpScopeContext(scopeInfo);
+      if (scopeContext) convInput = `${convInput}\n\n${scopeContext}`;
+    }
+  }
+  const requestInstructions = [instructions, writable &&
+    '请在一个 JSON 代码块中返回实际修改，格式为 {"edits":[{"path":"相对路径","content":"完整文件内容"}]}。仅修改允许的 Scope。',
+  ].filter(Boolean).join('\n');
+  const finish = (exitCode, summary) => {
+    const duration = Date.now() - startedAt;
+    if (exitCode) writeLog(`[http] failed ${summary}`);
+    return {
+      exit_code: exitCode, channel: 'http', summary, duration_ms: duration,
+      retries_429: retries429, effort: enforcedEffort,
+      telemetry: measureTelemetry(usage, requests, rateDurationMs, duration),
+    };
+  };
 
   for (let turn = 0; turn < maxTurns; turn++) {
     const body = {
@@ -541,7 +673,7 @@ export async function runDirectHttpWorker({
       reasoning: { effort: enforcedEffort },
       store: Boolean(enableTools && maxTurns > 1),
       stream: false,
-      ...(instructions && turn === 0 ? { instructions } : {}),
+      ...(requestInstructions ? { instructions: requestInstructions } : {}),
       ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
       ...(serviceTier ? { service_tier: serviceTier } : {}),
       ...(enableTools && sandbox === 'read-only' ? { tools: READONLY_HTTP_TOOLS, tool_choice: 'auto' } : {}),
@@ -581,7 +713,8 @@ export async function runDirectHttpWorker({
           writeLog(`[http] error ${lastError}`);
           break;
         }
-        resJson = JSON.parse(text);
+        try { resJson = JSON.parse(text); }
+        catch { lastError = 'HTTP 响应为空或 JSON 无效'; }
         break;
       } catch (err) {
         rateDurationMs += Date.now() - reqStart;
@@ -594,25 +727,29 @@ export async function runDirectHttpWorker({
     }
 
     if (!resJson) {
-      return {
-        exit_code: finalStatus === 429 ? 75 : 1,
-        channel: 'http',
-        summary: lastError || 'HTTP worker failed',
-        duration_ms: Date.now() - startedAt,
-        retries_429: retries429,
-        effort: enforcedEffort,
-        telemetry: measureTelemetry(usage, requests, rateDurationMs, Date.now() - startedAt),
-      };
+      return finish(finalStatus === 429 ? 75 : 1, lastError || `HTTP_${finalStatus}: 无有效响应`);
     }
 
     if (resJson.usage) addUsage(usage, resJson.usage);
-    const toolCalls = (resJson.output || []).filter((item) => item?.type === 'function_call');
-    if (toolCalls.length === 0 || !enableTools) {
-      finalText = extractResponseText(resJson);
+    if (resJson.status !== 'completed' || resJson.error || resJson.incomplete_details) {
+      const reason = resJson.error?.message || resJson.incomplete_details?.reason || '未成功完成';
+      return finish(1, `HTTP 响应 ${resJson.status ?? '缺少状态'}: ${reason}`);
+    }
+    const output = resJson.output ?? [];
+    if (!Array.isArray(output) || output.some((item) => item?.status && item.status !== 'completed')) {
+      return finish(1, 'HTTP 输出格式无效或未完成');
+    }
+    const toolCalls = output.filter((item) => item?.type === 'function_call');
+    if (!toolCalls.length) {
+      finalText = extractResponseText(resJson).trim();
+      if (!finalText) return finish(1, 'HTTP 响应正文为空');
       break;
     }
 
-    previousResponseId = resJson.id || '';
+    if (!enableTools || writable) return finish(1, 'HTTP 返回了未启用的工具调用');
+    if (turn + 1 >= maxTurns) return finish(1, 'HTTP 工具调用轮次耗尽');
+    if (!resJson.id || toolCalls.some((call) => !call.call_id)) return finish(1, 'HTTP 工具调用缺少标识');
+    previousResponseId = resJson.id;
     const outputs = toolCalls.map((tc) => {
       let args = {};
       try { args = JSON.parse(tc.arguments || '{}'); } catch {}
@@ -625,41 +762,20 @@ export async function runDirectHttpWorker({
     convInput = outputs;
   }
 
-  // 支持结构化补丁输出自动原子落盘
-  if (sandbox !== 'read-only' && finalText) {
-    const patchMatch = finalText.match(/```json\s*(\{\s*"edits"\s*:[\s\S]*?\})\s*```/);
-    if (patchMatch?.[1]) {
-      try {
-        const parsed = JSON.parse(patchMatch[1]);
-        if (Array.isArray(parsed?.edits) && parsed.edits.length > 0) {
-          applyStructuredEdits(workDir, parsed.edits, allowedScope);
-        }
-      } catch (e) {
-        writeLog(`[http-edit-error] ${e.message}`);
-        return {
-          exit_code: 2,
-          channel: 'http',
-          summary: e.message,
-          duration_ms: Date.now() - startedAt,
-          retries_429: retries429,
-          effort: enforcedEffort,
-          telemetry: measureTelemetry(usage, requests, rateDurationMs, Date.now() - startedAt),
-        };
-      }
+  if (!finalText) return finish(1, 'HTTP 工具调用轮次耗尽');
+  if (writable) {
+    try {
+      const parsed = JSON.parse(extractHttpPatchJson(finalText));
+      if (!Array.isArray(parsed?.edits) || !parsed.edits.length) throw new Error('缺少非空 edits 数组');
+      applyStructuredEdits(workDir, parsed.edits, allowedScope);
+    } catch (error) {
+      return finish(2, `HTTP 补丁无效: ${error.message}`);
     }
   }
 
-  if (summaryFile) writeUtf8(summaryFile, finalText || '(空响应)');
+  if (summaryFile) writeUtf8(summaryFile, finalText);
   writeLog(`[http] completed duration_ms=${Date.now() - startedAt} effort=${enforcedEffort} model=${model}`);
-  return {
-    exit_code: 0,
-    channel: 'http',
-    summary: finalText,
-    duration_ms: Date.now() - startedAt,
-    retries_429: retries429,
-    effort: enforcedEffort,
-    telemetry: measureTelemetry(usage, requests, rateDurationMs, Date.now() - startedAt),
-  };
+  return finish(0, finalText);
 }
 
 // ============================================================================
@@ -706,15 +822,20 @@ function getFreePort() {
   });
 }
 
-let activeAppServer = null;
+const activeAppServers = new Map();
 
-export async function acquireAppServerEndpoint(codexBin) {
-  if (activeAppServer?.alive) return activeAppServer.wsUrl;
+export async function acquireAppServerEndpoint(codexBin, { cwd = process.cwd(), sandbox = '' } = {}) {
+  const key = `${path.resolve(codexBin)}|${path.resolve(cwd)}|${sandbox || 'default'}`;
+  const cached = activeAppServers.get(key);
+  if (cached?.alive) return cached.wsUrl;
   try {
     const port = await getFreePort();
     const wsUrl = `ws://127.0.0.1:${port}`;
-    const child = spawn(codexBin, ['app-server', '--listen', wsUrl], {
+    const serverArgs = ['app-server', ...(sandbox ? ['-c', `sandbox_mode=${JSON.stringify(sandbox)}`] : []), '--listen', wsUrl];
+    const child = spawn(codexBin, serverArgs, {
+      cwd,
       stdio: ['ignore', 'ignore', 'ignore'],
+      env: buildChildEnvWithManagedBin(),
       windowsHide: true,
     });
     child.unref?.();
@@ -731,8 +852,11 @@ export async function acquireAppServerEndpoint(codexBin) {
       poll();
     });
     if (ready) {
-      activeAppServer = { wsUrl, child, alive: true };
-      child.once('exit', () => { if (activeAppServer?.child === child) activeAppServer.alive = false; });
+      const entry = { wsUrl, child, alive: true };
+      activeAppServers.set(key, entry);
+      child.once('exit', () => {
+        if (activeAppServers.get(key)?.child === child) activeAppServers.delete(key);
+      });
       return wsUrl;
     }
     try { child.kill(); } catch {}
@@ -746,6 +870,16 @@ export function buildCodexArgs({
   provider = '', serviceTierForCli = '', useJson = true, ephemeral = true, images = [],
   summaryFile = '', remoteWsUrl = '', ignoreUserConfig = false,
 }) {
+  if (remoteWsUrl && !resumeLast) {
+    const args = ['exec', '--remote', remoteWsUrl, '--color', 'never'];
+    if (useJson) args.push('--json');
+    if (resumeSessionId) args.push('resume', resumeSessionId);
+    if (model) args.push('--model', model);
+    if (effortForCli) args.push('-c', `model_reasoning_effort="${effortForCli}"`);
+    for (const img of images) args.push('--image', img);
+    args.push('--output-last-message', summaryFile, '-');
+    return args;
+  }
   const args = ['exec', '--cd', workDir, '--sandbox', sandbox, '--color', 'never'];
   if (remoteWsUrl) args.push('--remote', remoteWsUrl);
   if (ignoreUserConfig) args.push('--ignore-user-config');
@@ -774,7 +908,7 @@ export async function runCodexStreaming(codexBin, args, {
   const logStream = fs.createWriteStream(runLogFile, { flags: 'a', encoding: 'utf8' });
   const spec = buildWinCmdSpawn(codexBin, args);
   return new Promise((resolve) => {
-    const child = spawn(spec.cmd, spec.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: spec.isWinCmd });
+    const child = spawn(spec.cmd, spec.args, { cwd, env: buildChildEnvWithManagedBin(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: spec.isWinCmd });
     let lastEventAt = Date.now();
     let firstTokenSeen = false;
     let settled = false;
@@ -859,11 +993,17 @@ export async function runCodexStreaming(codexBin, args, {
   });
 }
 
-export function selectExecutionChannel({ channel = 'auto', sandbox = 'read-only', agentName = '', codexInfo = null } = {}) {
+export function selectExecutionChannel({ channel = 'auto', sandbox = 'read-only', agentName = '', codexInfo = null, workDir = '', scopeEntries = null } = {}) {
   if (channel === 'http') return 'http';
   if (channel === 'exec' || channel === 'app-server') return channel;
   if (codexInfo?.is_override) return 'exec';
   const lightAgents = new Set(['file-searcher', 'contract-checker', 'backend-code-reviewer', 'frontend-code-reviewer', 'fast-coder', 'auto-fixer']);
-  if (sandbox === 'read-only' || lightAgents.has(String(agentName || ''))) return 'http';
+  if (sandbox === 'read-only') return 'http';
+  if (lightAgents.has(String(agentName || ''))) {
+    if (workDir || Array.isArray(scopeEntries)) {
+      return inspectHttpWriteScope(workDir, scopeEntries || []).eligible ? 'http' : 'app-server';
+    }
+    return 'http';
+  }
   return 'app-server';
 }

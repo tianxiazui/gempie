@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-export const KIT_ROOT = path.resolve(import.meta.dirname, '..', '..');
+export const KIT_ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 export const CONTROL_ROOT = path.resolve(process.env.HARNESS_CONTROL_ROOT || path.join(KIT_ROOT));
 
 export function makeTempDir(prefix = 'mhk-test-') {
@@ -21,10 +22,12 @@ export function writeFile(filePath, content) {
 }
 
 export function runNode(scriptPath, args = [], { env = {}, cwd = KIT_ROOT, input = '' } = {}) {
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_TEST_CONTEXT;
   try {
     const stdout = execFileSync(process.execPath, [scriptPath, ...args], {
       cwd,
-      env: { ...process.env, ...env },
+      env: { ...childEnv, ...env },
       input,
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],

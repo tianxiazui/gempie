@@ -10,7 +10,7 @@
    - 纯净源码与便携资产仓库，可随时迁移、版本管理或复制到其他电脑，不含本机运行态垃圾文件：
      - `deploy.ps1`：一键部署/刷新入口（同步配置到 Magpie / 反重力 / Codex，并将操控脚本落盘到 `%USERPROFILE%\.gempie`）
      - `verify.ps1`：全量自动化自检脚本（含治理包的部署与运行态校验，核验操控目录、`Magpie` 5 个 Skills 与 `magpie-memory` MCP、10 个子代理模型、Hook、`handoff.mjs` 与 `codex-worker.mjs` 全链路）
-     - `restore.ps1`：一键还原入口（读取 `%USERPROFILE%\.gempie\backups\initial-snapshot\manifest.json` 无损回退）
+     - `restore.ps1`：根据 `%USERPROFILE%\.gempie\backups\initial-snapshot\manifest.json` 还原受管项。
      - `scripts/`：`harness-lib.mjs`（公共基础库与安全启动器）、`apply-config.mjs`（部署引擎）、`handoff.mjs`（目录级任务状态与基线总线，支持 `repomap` / `review-pack` / `doctor`）、`worker-runtime.mjs` / `dag-scheduler.mjs` / `codex-worker.mjs`（双通道并发协程池、事件驱动 DAG 调度与一键 `pipeline` 总线）、`pre-judge-check.mjs`（通用静态与红线前置预检）、`audit-digest.mjs`（增量会话与状态摩擦采集器）
      - `assets/`：`instructions/`、`rules/`、`hooks/`、`skills/`（5 个技能，含 `skills/harness-auto/REFERENCE.md`）、`subagents/`（10 个子代理）、`sidecars/harness-daily-reform/`（默认停用）、`templates/LESSONS-GLOBAL.md`
 2. **本机操控文件夹（`%USERPROFILE%\.gempie`，即 `~/.gempie`）**
@@ -66,7 +66,7 @@
 ## 快速使用：部署、验证与还原
 
 ### 1. 开发改造或迁移到新电脑后重新部署
-1. 确保目标电脑已安装 **Node.js (≥ 18)**、**Magpie** 以及 **Antigravity / Codex**。
+1. 确保目标电脑已安装 **Node.js 18.19.0 或更高版本**、**Magpie** 以及 **Antigravity / Codex**。
 2. 将整个 `Gempie` 开发目录放在任意盘符/路径（如 `F:\Gempie`）。
 3. 在 PowerShell 中执行（会自动将脚本与 Hook 同步到 `%USERPROFILE%\.gempie`）：
 ```powershell
@@ -77,11 +77,15 @@ powershell -ExecutionPolicy Bypass -File .\verify.ps1
 
 看到全部检查通过、失败 `0` 项且退出码为 `0` 即部署成功。
 
-### 2. 随时无损还原到部署前状态
+### 2. 还原受管配置
+
+首次部署会保存受管文件和技能目录的原件。新快照包含内容摘要，完整部署后还会生成 `deployed.json`。恢复前会核对当前用户目录、操控目录、Magpie 数据目录和备份内容。受管文件或技能目录在部署后被修改时，恢复会列出冲突并中止。请先另存个人修改，恢复部署时的版本再重试，完成后合并个人修改。自定义代理及其他非受管文件会保留。
+
+旧版快照仅处理原清单中可识别的受管项，缺少初始摘要或部署记录时无法核对相应的历史内容。首次升级前请另存共享配置。备份、部署和还原共用 `GEMPIE_HOME` 下的 `config.lock`。进程意外终止后，如锁仍存在，请核对文件中的进程号及现场备份，再处理残留锁。
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\restore.ps1
 ```
-或者通过 Magpie CLI 切回部署前创建的预设快照：
+如果首次部署时成功保存了 Magpie 预设，也可单独切回该预设。此命令只处理 Magpie 预设。
 ```powershell
 & "$env:LOCALAPPDATA\Programs\magpie\magpie.exe" use pre-harness-backup
 ```
@@ -117,11 +121,13 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 | `backend-dev` | 执行组（Scope 内可写） | `auto/gpt-6.3-astra` | 按 Plan Scope 实现后端逻辑并自检 `verify-gate` |
 | `frontend-dev` | 执行组（Scope 内可写） | `auto/gpt-6.3-astra` | 按 Plan Scope 实现 UI/状态流并自检 `verify-gate` |
 | `contract-checker` | 裁判组（只读异构快审） | `auto/gpt-6.2-sol` | 面向 L1 常规改动的 Diff-Only 只读异构快审并按 `rubric-judge` 打分 |
-| `backend-code-reviewer` | 裁判组（绝对只读异构） | `auto/gpt-6.3-astra` | 针对后端改动做事务/并发/安全独立审校并按 `rubric-judge` 打分 |
-| `frontend-code-reviewer` | 裁判组（绝对只读异构） | `auto/gpt-6.3-astra` | 针对前端改动做渲染/响应式/内存/XSS 独立审校并按 `rubric-judge` 打分 |
+| `backend-code-reviewer` | 裁判组（只读） | `auto/gpt-6.2-sol` | 独立评审后端改动并按 `rubric-judge` 打分 |
+| `frontend-code-reviewer` | 裁判组（只读） | `auto/gpt-6.2-sol` | 独立评审前端改动并按 `rubric-judge` 打分 |
 | `frontend-visual-reviewer` | 裁判组（只读运行态） | `auto/gpt-6.3-astra` | 核验真实运行截图、视口布局与零 Console Error |
 
-> 注：Magpie 同步生成的 `.toml` 仅绑定模型字段；通过 `codex-worker.mjs` 派发时，非 Luna 编码/探查预设默认 `medium`（规划/裁判 `high`），若直接由原生 Codex `spawn_agent` 调用则继承 `~/.codex/config.toml` 的 `agents.default_subagent_reasoning_effort`。
+完整评审根据 Scope 中的扩展名选择角色。`.jsx`、`.tsx`、`.vue`、`.svelte`、`.css`、`.scss`、`.html` 走前端评审，其他条目走后端评审。混合范围会调用两个角色，两个报告都通过才可验收。`--judge-agent` 可显式指定单个角色。视觉评审需单独调用。
+
+当 `.toml` 只绑定模型时，执行器依次从同名 Markdown 文件和 Magpie 的 `prompt` 读取角色正文。HTTP 写入任务必须返回 `completed` 状态和包含实际变更的 `edits` 数组，支持纯 JSON 或单个 JSON 代码块。只读任务需要非空最终正文。
 
 ---
 

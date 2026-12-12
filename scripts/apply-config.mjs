@@ -3,11 +3,13 @@
 import fs, { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   CLAUDE_MODEL_RE,
   DEFAULT_MAX_CONCURRENT,
+  MAX_ALLOWED_CONCURRENT,
   ensureCodexAgentTomlModelAsync,
   ensureTomlSectionKey,
   findMagpieExe,
@@ -15,21 +17,27 @@ import {
   sha256Bytes,
   sha256Text as sha256,
 } from './harness-lib.mjs';
+import { ensureRipgrep } from './ripgrep-provisioner.mjs';
 
-const NODE_MAJOR = Number(process.versions.node.split('.')[0]);
-if (NODE_MAJOR < 18) { console.error(`要求 Node.js >= 18，当前版本为 ${process.versions.node}`); process.exit(1); }
+const [major, minor] = process.versions.node.split('.').map(Number);
+if (major < 18 || (major === 18 && minor < 19)) { console.error(`要求 Node.js >= 18.19，当前版本为 ${process.versions.node}`); process.exit(1); }
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const KIT_ROOT = path.resolve(__dirname, '..');
 const HOME = path.resolve(process.env.USERPROFILE || os.homedir());
-const CONTROL_ROOT = path.resolve(process.env.GEMPIE_HOME || path.join(HOME, '.gempie'));
+const CONTROL_ROOT = path.resolve(process.env.GEMPIE_HOME?.trim() || path.join(HOME, '.gempie'));
 const DAILY_REFORM_SIDECAR = path.join('sidecars', 'harness-daily-reform', 'sidecar.json');
-const SNAPSHOT_COPY_OPTIONS = { recursive: true, force: true, filter: () => true };
+const SNAPSHOT_COPY_OPTIONS = { recursive: true, force: true, verbatimSymlinks: true };
+const CONTROL_SCRIPTS = ['harness-lib.mjs', 'handoff.mjs', 'worker-runtime.mjs', 'dag-scheduler.mjs', 'codex-worker.mjs', 'pre-judge-check.mjs', 'audit-digest.mjs'];
+const RETIRED_SCRIPTS = ['hygiene-pack.mjs', 'run-verify.ps1', 'verify.mjs'];
+const CONTROL_HOOKS = ['session-start.js', 'before-tool-guard.js'];
+const MAGPIE_OPTIONS = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, windowsHide: true };
 const SKILL_NAMES = ['verify-gate', 'rubric-judge', 'harness-auto', 'postmortem', 'doc-garden'];
 
 function parseArgs(argv) {
-  const args = { mode: 'deploy', force: false, withDailySidecar: false };
+  if (argv.slice(2).filter((arg) => /^--mode(?:=|$)/.test(arg)).length > 1) throw new Error('禁止重复指定 --mode');
+  const args = { mode: 'deploy', force: false, withDailySidecar: false, skipRg: false };
   for (let i = 2; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--mode') {
@@ -42,17 +50,20 @@ function parseArgs(argv) {
       args.mode = val;
     } else if (token === '--force') args.force = true;
     else if (token === '--with-daily-sidecar') args.withDailySidecar = true;
-    else throw new Error(`未知参数: ${token}，仅支持 --mode backup|deploy|restore、--force、--with-daily-sidecar`);
+    else if (token === '--skip-rg') args.skipRg = true;
+    else throw new Error(`未知参数: ${token}，仅支持 --mode backup|deploy|restore、--force、--with-daily-sidecar、--skip-rg`);
   }
   return args;
 }
 
-function getMagpieDataDir(magpieExe) {
+export function getMagpieDataDir(magpieExe) {
+  if (process.env.MAGPIE_DATA_DIR?.trim()) return path.resolve(process.env.MAGPIE_DATA_DIR.trim());
   if (magpieExe) {
-    try {
-      const m = execFileSync(magpieExe, ['data'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).match(/files:\s*(.+)/);
-      if (m?.[1]) return m[1].trim();
-    } catch {}
+    const output = execFileSync(magpieExe, ['data'], { ...MAGPIE_OPTIONS, timeout: 5000 });
+    const files = output.split(/\r?\n/).filter((line) => /^files:/i.test(line.trim()));
+    const dir = files[0]?.trim().slice('files:'.length).trim();
+    if (files.length !== 1 || !dir || !path.isAbsolute(dir)) throw new Error('magpie data 必须返回唯一的 files: 绝对路径');
+    return path.resolve(dir);
   }
   return path.join(HOME, '.config', 'magpie');
 }
@@ -225,9 +236,7 @@ function parseFrontmatter(mdText) {
   return { meta, body: m[2].trim() };
 }
 
-async function runBackup(magpieExe, magpieDir) {
-  const snapDir = path.join(CONTROL_ROOT, 'backups', 'initial-snapshot');
-  if (await pathExists(path.join(snapDir, 'manifest.json'))) { console.log(`[skip] 初始快照已存在: ${snapDir}`); return snapDir; }
+function snapshotTargets(magpieDir) {
   const targets = [
     { id: 'magpie-library-json', type: 'file', src: path.join(magpieDir, 'library.json'), backupRel: 'magpie/library.json' },
     { id: 'magpie-library-dir', type: 'dir', src: path.join(magpieDir, 'library'), backupRel: 'magpie/library' },
@@ -240,18 +249,185 @@ async function runBackup(magpieExe, magpieDir) {
     { id: 'codex-agents-md', type: 'file', src: path.join(HOME, '.codex', 'AGENTS.md'), backupRel: 'codex/AGENTS.md' },
     { id: 'codex-hooks', type: 'file', src: path.join(HOME, '.codex', 'hooks.json'), backupRel: 'codex/hooks.json' },
   ];
-  await ensureDir(snapDir);
-  const items = await Promise.all(targets.map(async (t) => {
-    const existed = await pathExists(t.src);
-    if (existed) {
-      const dst = path.join(snapDir, t.backupRel);
-      await ensureDir(path.dirname(dst));
-      await fsp.cp(t.src, dst, t.type === 'dir' ? SNAPSHOT_COPY_OPTIONS : { force: true });
+  targets.push({ id: 'codex-config', type: 'file', src: path.join(HOME, '.codex', 'config.toml'), backupRel: 'codex/config.toml' });
+  const agents = fs.readdirSync(path.join(KIT_ROOT, 'assets', 'subagents')).filter((name) => name.endsWith('.md'));
+  const members = {
+    'magpie-library-dir': ['instructions.md', 'instructions/codex.md', 'commands/postmortem.md', 'commands/doc-garden.md',
+      ...agents.map((name) => `subagents/${name}`), ...SKILL_NAMES.map((name) => `skills/${name}`)],
+    'gemini-skills-dir': SKILL_NAMES,
+    'codex-skills-dir': SKILL_NAMES,
+    'codex-agents-dir': agents.flatMap((name) => [name, name.replace(/\.md$/, '.toml')]),
+  };
+  const managed = targets.flatMap((target) => target.type === 'file' ? [target] : members[target.id].map((name) => ({
+    id: `${target.id}/${name}`, type: SKILL_NAMES.includes(path.basename(name)) ? 'dir' : 'file',
+    src: path.join(target.src, name), backupRel: `${target.backupRel}/${name}`, parentId: target.id,
+  })));
+  for (const name of [...CONTROL_SCRIPTS, ...RETIRED_SCRIPTS, 'run-verify.mjs', ...CONTROL_HOOKS]) {
+    const rel = `${CONTROL_HOOKS.includes(name) ? 'hooks' : 'scripts'}/${name}`;
+    managed.push({ id: rel, type: 'file', src: path.join(CONTROL_ROOT, rel), backupRel: `control/${rel}` });
+  }
+  return { managed, legacy: targets };
+}
+
+const snapshotRoot = path.join(CONTROL_ROOT, 'backups', 'initial-snapshot');
+const deploymentRecord = path.join(snapshotRoot, 'deployed.json');
+const statOptional = async (file) => fsp.lstat(file).catch((error) => {
+  if (error.code === 'ENOENT') return null;
+  throw error;
+});
+
+async function fingerprint(file, entry) {
+  if (entry.isSymbolicLink()) return sha256(`link:${await fsp.readlink(file)}`);
+  if (entry.isFile()) return sha256Bytes(await fsp.readFile(file));
+  if (!entry.isDirectory()) throw new Error(`不支持的快照类型 ${file}`);
+  const children = [];
+  for (const name of (await fsp.readdir(file)).sort()) {
+    const child = path.join(file, name);
+    children.push([name, await fingerprint(child, await fsp.lstat(child))]);
+  }
+  return sha256(JSON.stringify(children));
+}
+
+async function currentDigest(file) {
+  const entry = await statOptional(file);
+  return entry ? fingerprint(file, entry) : null;
+}
+
+async function recordDeployment(magpieDir, withDailySidecar) {
+  const record = {};
+  const previous = await statOptional(deploymentRecord) ? JSON.parse(await readUtf8(deploymentRecord)) : {};
+  for (const item of snapshotTargets(magpieDir).managed) {
+    if (item.id === 'gemini-sidecar-daily-reform' && !withDailySidecar) {
+      if (Object.hasOwn(previous, item.id)) record[item.id] = previous[item.id];
+      continue;
     }
-    return { ...t, existed };
-  }));
-  await writeUtf8(path.join(snapDir, 'manifest.json'), JSON.stringify({ created_at: new Date().toISOString(), home: HOME, control_root: CONTROL_ROOT, magpie_dir: magpieDir, items }, null, 2));
-  if (magpieExe) { try { execFileSync(magpieExe, ['save', 'pre-harness-backup'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch {} }
+    record[item.id] = await currentDigest(item.src);
+  }
+  await atomicWrite(deploymentRecord, JSON.stringify(record, null, 2));
+}
+
+function isStrictChild(root, file) {
+  const relative = path.relative(root, file);
+  return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function legacyBackupEntry(item) {
+  if (!item.existed && (item.backupRel === null || item.backupRel === '')) return null;
+  const rel = item.backupRel;
+  if (typeof rel !== 'string' || !rel || path.win32.parse(rel).root || rel.split(/[\\/]/).includes('..')) {
+    throw new Error(`快照备份路径无效 ${item.id}`);
+  }
+  const backup = path.resolve(snapshotRoot, rel);
+  if (!isStrictChild(snapshotRoot, backup)) throw new Error(`快照备份路径无效 ${item.id}`);
+  const entry = await statOptional(backup);
+  if (Boolean(entry) !== item.existed || (entry && !(item.type === 'dir' ? entry.isDirectory() : entry.isFile()))) {
+    throw new Error(`备份文件缺失或类型错误 ${backup}`);
+  }
+  if (entry && !isStrictChild(await fsp.realpath(snapshotRoot), await fsp.realpath(backup))) {
+    throw new Error(`快照备份路径无效 ${item.id}`);
+  }
+  return entry;
+}
+
+async function validateLegacyItems(items, magpieDir, legacy, managed) {
+  const aliases = new Map([
+    ['gemini-hooks-json', 'gemini-hooks'],
+    ['codex-hooks-json', 'codex-hooks'],
+    ['codex-config-toml', 'codex-config'],
+  ]);
+  const targets = new Map(legacy.map((target) => [target.id, target]));
+  const seen = new Set();
+  const restored = new Set();
+  const results = [];
+  for (const item of items) {
+    if (typeof item?.id !== 'string' || !item.id || seen.has(item.id) || typeof item.src !== 'string' ||
+        !path.isAbsolute(item.src) || typeof item.existed !== 'boolean' || !['file', 'dir'].includes(item.type)) {
+      throw new Error(`快照条目无效 ${item?.id}`);
+    }
+    seen.add(item.id);
+    const target = targets.get(aliases.get(item.id) ?? item.id);
+    if (target ? target.src !== item.src || target.type !== item.type :
+      !isStrictChild(HOME, item.src) && !isStrictChild(magpieDir, item.src)) throw new Error(`快照条目无效 ${item.id}`);
+    const entry = await legacyBackupEntry(item);
+    if (!target || restored.has(target.id)) continue;
+    restored.add(target.id);
+    if (target.type === 'file') {
+      results.push({ ...target, backupRel: item.backupRel, existed: item.existed });
+      continue;
+    }
+    for (const member of managed.filter((candidate) => candidate.parentId === target.id)) {
+      const subRel = path.relative(target.src, member.src).replace(/\\/g, '/');
+      const backupRel = entry ? path.posix.join(item.backupRel.replace(/\\/g, '/'), subRel) : null;
+      const source = backupRel && path.join(snapshotRoot, backupRel);
+      const original = source && await statOptional(source);
+      if (original) {
+        if (!isStrictChild(await fsp.realpath(snapshotRoot), await fsp.realpath(path.dirname(source)))) throw new Error(`快照备份路径无效 ${member.id}`);
+        await fingerprint(source, original);
+      }
+      results.push({ ...member, backupRel, existed: Boolean(original) });
+    }
+  }
+  console.warn('旧快照仅恢复已有清单中的受管项，未记录的目录保持原样');
+  return results;
+}
+
+async function validateSnapshot(magpieDir) {
+  const manifest = JSON.parse(await readUtf8(path.join(snapshotRoot, 'manifest.json')));
+  const { managed, legacy } = snapshotTargets(magpieDir);
+  const isLegacy = manifest.version === undefined;
+  if ((!isLegacy && manifest.version !== 2) || manifest.home !== HOME ||
+      ((!isLegacy || manifest.control_root !== undefined) && manifest.control_root !== CONTROL_ROOT) ||
+      ((!isLegacy || manifest.magpie_dir !== undefined) && manifest.magpie_dir !== magpieDir) ||
+      !Array.isArray(manifest.items) || !manifest.items.length) throw new Error('快照版本、目录归属或条目无效');
+  if (isLegacy) return validateLegacyItems(manifest.items, magpieDir, legacy, managed);
+  const expected = new Map(managed.map((target) => [target.id, target]));
+  const results = [];
+  for (const item of manifest.items) {
+    const target = expected.get(item.id);
+    if (!target || target.src !== item.src || target.backupRel !== item.backupRel || target.type !== item.type ||
+        typeof item.existed !== 'boolean') throw new Error(`快照条目无效 ${item.id}`);
+    expected.delete(item.id);
+    const backup = path.join(snapshotRoot, target.backupRel);
+    const entry = await statOptional(backup);
+    if (Boolean(entry) !== item.existed || (entry && !entry.isSymbolicLink() &&
+        !(item.type === 'dir' ? entry.isDirectory() : entry.isFile()))) throw new Error(`备份文件缺失或类型错误 ${backup}`);
+    if ((entry ? await fingerprint(backup, entry) : null) !== item.digest) throw new Error(`备份校验失败 ${backup}`);
+    results.push({ ...target, existed: item.existed });
+  }
+  expected.delete('scripts/verify.mjs');
+  if (expected.size) throw new Error('快照条目不完整');
+  return results;
+}
+
+async function runBackup(magpieExe, magpieDir) {
+  const snapDir = snapshotRoot;
+  if (await statOptional(snapDir)) {
+    await validateSnapshot(magpieDir);
+    return snapDir;
+  }
+  await ensureDir(path.dirname(snapDir));
+  const staging = await fsp.mkdtemp(`${snapDir}.`);
+  try {
+    const items = [];
+    for (const target of snapshotTargets(magpieDir).managed) {
+      const entry = await statOptional(target.src);
+      const digest = entry ? await fingerprint(target.src, entry) : null;
+      if (entry) {
+        if (!entry.isSymbolicLink() && entry.isDirectory() !== (target.type === 'dir')) throw new Error(`配置类型错误 ${target.src}`);
+        const dest = path.join(staging, target.backupRel);
+        await ensureDir(path.dirname(dest));
+        await fsp.cp(target.src, dest, SNAPSHOT_COPY_OPTIONS);
+        if (await fingerprint(dest, await fsp.lstat(dest)) !== digest) throw new Error(`备份校验失败 ${target.src}`);
+      }
+      items.push({ ...target, existed: Boolean(entry), digest });
+    }
+    await writeUtf8(path.join(staging, 'manifest.json'), JSON.stringify({ version: 2, created_at: new Date().toISOString(), home: HOME, control_root: CONTROL_ROOT, magpie_dir: magpieDir, items }, null, 2));
+    await fsp.rename(staging, snapDir);
+  } catch (error) {
+    await fsp.rm(staging, { recursive: true, force: true });
+    throw error;
+  }
+  if (magpieExe) { try { execFileSync(magpieExe, ['save', 'pre-harness-backup'], MAGPIE_OPTIONS); } catch (error) { console.warn(`Magpie 预设备份失败 ${error.message}`); } }
   console.log(`[Backup] 已完成初始快照: ${snapDir}`);
   return snapDir;
 }
@@ -262,14 +438,14 @@ function runMagpieSync(magpieExe, { preserveClaudeMd = false } = {}) {
   const hadClaudeMd = preserveClaudeMd && fs.existsSync(claudeMdPath);
   const prevClaudeMd = hadClaudeMd ? fs.readFileSync(claudeMdPath) : null;
   let out = '';
-  try { out = execFileSync(magpieExe, ['library', 'sync'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
+  try { out = execFileSync(magpieExe, ['library', 'sync'], MAGPIE_OPTIONS); }
   catch (error) { throw new Error(`magpie library sync 执行失败: ${error.message}`, { cause: error }); }
   finally {
     if (preserveClaudeMd) {
       try {
         if (hadClaudeMd) { const cur = fs.existsSync(claudeMdPath) ? fs.readFileSync(claudeMdPath) : null; if (!cur || !cur.equals(prevClaudeMd)) fs.writeFileSync(claudeMdPath, prevClaudeMd); }
         else if (fs.existsSync(claudeMdPath)) fs.unlinkSync(claudeMdPath);
-      } catch {}
+      } catch (error) { throw new Error('恢复 CLAUDE.md 失败', { cause: error }); }
     }
   }
   if (out.trim()) console.log(out.trim());
@@ -310,7 +486,7 @@ export async function restoreMissingCodexAgentModels(agentsDir, subagents) {
       if (res.updated) { changed = true; return { info: `[Deploy] 已补回 Codex 子代理模型绑定: ${name} -> ${res.model}` }; }
     } catch (e) { return { warning: `[WARN] ${path.basename(tomlPath)} 模型同步失败：${e.message}` }; }
   });
-  for (const m of msgs) { if (m?.warning) console.warn(m.warning); if (m?.info) console.log(m.info); }
+  for (const m of msgs) { if (m?.warning) throw new Error(m.warning); if (m?.info) console.log(m.info); }
   return changed;
 }
 
@@ -332,51 +508,45 @@ const buildHookCommand = (rel) => `node "${path.join(CONTROL_ROOT, 'hooks', rel)
 async function deployControlScripts() {
   const scriptsDir = path.join(CONTROL_ROOT, 'scripts');
   await ensureDir(scriptsDir);
-  const files = ['harness-lib.mjs', 'handoff.mjs', 'worker-runtime.mjs', 'dag-scheduler.mjs', 'codex-worker.mjs', 'pre-judge-check.mjs', 'audit-digest.mjs', 'verify.mjs'];
-  const retired = ['hygiene-pack.mjs', 'run-verify.ps1'];
   const runVerifySrc = path.join(KIT_ROOT, 'assets', 'skills', 'verify-gate', 'scripts', 'run-verify.mjs');
   await Promise.all([
-    ...files.map((name) => copyFileIfChanged(path.join(KIT_ROOT, 'scripts', name), path.join(scriptsDir, name))),
-    ...retired.map((name) => removePathIfPresent(path.join(scriptsDir, name))),
+    ...CONTROL_SCRIPTS.map((name) => copyFileIfChanged(path.join(KIT_ROOT, 'scripts', name), path.join(scriptsDir, name))),
+    ...RETIRED_SCRIPTS.map((name) => removePathIfPresent(path.join(scriptsDir, name))),
     copyFileIfChanged(runVerifySrc, path.join(scriptsDir, 'run-verify.mjs')),
   ]);
 }
 
-async function backupCodexConfig(codexConfigPath, snapshotDir) {
-  if (!await pathExists(codexConfigPath)) return;
-  const manifestPath = path.join(snapshotDir, 'manifest.json');
-  const manifest = JSON.parse(await readUtf8(manifestPath));
-  if (manifest.items.some((item) => item.id === 'codex-config')) return;
-  const backupRel = 'codex/config.toml';
-  const backup = path.join(snapshotDir, backupRel);
-  await ensureDir(path.dirname(backup));
-  await fsp.copyFile(codexConfigPath, backup);
-  manifest.items.push({ id: 'codex-config', type: 'file', src: codexConfigPath, backupRel, existed: true });
-  const temporary = `${manifestPath}.${process.pid}.tmp`;
-  await writeUtf8(temporary, JSON.stringify(manifest, null, 2));
-  await fsp.rename(temporary, manifestPath);
-}
-
 async function ensureCodexShellEnvConcurrency(codexConfigPath) {
-  if (!await pathExists(codexConfigPath)) return false;
-  const raw = await readUtf8(codexConfigPath);
-  const legacyMatch = raw.match(/^\s*MAGPIE_HARNESS_MAX_CONCURRENT\s*=\s*"?([^"\r\n]+)"?\s*(?:\r?\n|$)/m);
-  const cleanedRaw = legacyMatch ? raw.replace(/^\s*MAGPIE_HARNESS_MAX_CONCURRENT\s*=\s*[^\r\n]*(?:\r?\n|$)/gm, '') : raw;
-  const fallbackVal = legacyMatch?.[1]?.trim() || String(DEFAULT_MAX_CONCURRENT);
-  const { text, updated } = ensureTomlSectionKey(cleanedRaw, 'shell_environment_policy.set', 'GEMPIE_MAX_CONCURRENT', fallbackVal, { overwrite: false });
+  const raw = await statOptional(codexConfigPath) ? await readUtf8(codexConfigPath) : '';
+  let inSection = false;
+  let legacyValue;
+  const cleanedRaw = raw.split(/\r?\n/).filter((line) => {
+    if (/^\s*\[/.test(line)) inSection = /^\s*\[shell_environment_policy\.set\]\s*(?:#.*)?$/.test(line);
+    if (!inSection) return true;
+    const assignment = line.match(/^\s*(["']?)((?:MAGPIE_HARNESS|GEMPIE)_MAX_CONCURRENT)\1\s*=(.*)$/);
+    if (!assignment) return true;
+    const value = assignment[3].match(/^\s*(["']?)([1-9]\d*)\1\s*(?:#.*)?$/);
+    if (!value || !Number.isSafeInteger(Number(value[2])) || Number(value[2]) > MAX_ALLOWED_CONCURRENT) throw new Error(`并发值无效 ${assignment[2]}`);
+    if (assignment[2] === 'GEMPIE_MAX_CONCURRENT') return true;
+    legacyValue = value[2];
+    return false;
+  }).join(raw.includes('\r\n') ? '\r\n' : '\n');
+  const fallbackVal = legacyValue ?? String(DEFAULT_MAX_CONCURRENT);
+  const { text, updated, value } = ensureTomlSectionKey(cleanedRaw, 'shell_environment_policy.set', 'GEMPIE_MAX_CONCURRENT', fallbackVal, { overwrite: false });
   if (updated || cleanedRaw !== raw) {
-    await writeUtf8(codexConfigPath, text);
-    console.log(`[Deploy] 已写入 Codex 环境变量默认并发度 GEMPIE_MAX_CONCURRENT=${fallbackVal}`);
+    await atomicWrite(codexConfigPath, text);
+    console.log(`[Deploy] 已写入 Codex 环境变量默认并发度 GEMPIE_MAX_CONCURRENT=${value}`);
   }
   return updated || cleanedRaw !== raw;
 }
 
 async function runDeploy(magpieExe, magpieDir, options = {}) {
+  const hooksPath = path.join(HOME, '.gemini', 'config', 'hooks.json');
+  await readGeminiHooks(hooksPath);
   const snapshotDir = await runBackup(magpieExe, magpieDir);
   const codexConfigPath = path.join(HOME, '.codex', 'config.toml');
-  await backupCodexConfig(codexConfigPath, snapshotDir);
   await Promise.all([
-    replaceDirectory(path.join(KIT_ROOT, 'assets', 'hooks'), path.join(CONTROL_ROOT, 'hooks')),
+    ...CONTROL_HOOKS.map((name) => copyFileIfChanged(path.join(KIT_ROOT, 'assets', 'hooks', name), path.join(CONTROL_ROOT, 'hooks', name))),
     deployControlScripts(),
     ensureDir(path.join(CONTROL_ROOT, 'runtime', 'logs')),
     ensureDir(path.join(CONTROL_ROOT, 'runtime', 'reviews')),
@@ -465,7 +635,7 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
   await reconcileAppliedCodexSubagents(libJson, codexAgentsDir, subagentEntries);
 
   const libraryChanged = !prevLibState.exists || !isLibrarySemanticallyEqual(prevLibJson, libJson);
-  if (libraryChanged) { await writeUtf8(libJsonPath, JSON.stringify(libJson, null, 2)); console.log(`[Deploy] 已更新 Magpie library.json: ${libJsonPath}`); }
+  if (libraryChanged) { await atomicWrite(libJsonPath, JSON.stringify(libJson, null, 2)); console.log(`[Deploy] 已更新 Magpie library.json: ${libJsonPath}`); }
   const codexHooksPath = path.join(HOME, '.codex', 'hooks.json');
   const [missingAgents, hasCodexAgentsMd, hasCodexHooks] = await Promise.all([
     Promise.all(subagentEntries.map(({ name }) => Promise.all([pathExists(path.join(codexAgentsDir, `${name}.toml`)), pathExists(path.join(codexAgentsDir, `${name}.md`))]).then(([a, b]) => a || b))).then((r) => r.some((x) => !x)),
@@ -482,7 +652,7 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
   const modelsChanged = await restoreMissingCodexAgentModels(codexAgentsDir, subagentEntries);
   if (shouldSync || modelsChanged) {
     const postLib = (await pathExists(libJsonPath)) ? JSON.parse(await readUtf8(libJsonPath)) : structuredClone(libJson);
-    if (await reconcileAppliedCodexSubagents(postLib, codexAgentsDir, subagentEntries)) await writeUtf8(libJsonPath, JSON.stringify(postLib, null, 2));
+    if (await reconcileAppliedCodexSubagents(postLib, codexAgentsDir, subagentEntries)) await atomicWrite(libJsonPath, JSON.stringify(postLib, null, 2));
   }
   ensureCodexHooksMatcher(codexHooksPath);
   await ensureCodexShellEnvConcurrency(codexConfigPath);
@@ -508,13 +678,35 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
     })(),
     cleanupLegacyClaudeArtifacts(HOME, subagentEntries.map((e) => e.name), path.join(snapshotDir, 'claude-managed')),
   ]);
+  if (!options.skipRg && process.env.GEMPIE_SKIP_RG !== '1') {
+    await ensureRipgrep({ controlRoot: CONTROL_ROOT, homeDir: HOME, env: process.env, warn: console.log });
+  }
+  await recordDeployment(magpieDir, options.withDailySidecar);
   console.log(`[Deploy] 已同步本机操控目录: ${CONTROL_ROOT}`);
   console.log('[Deploy] Gempie (反重力 IDE ~/.gemini/config + Codex ~/.codex) 四层 Harness 部署完成！');
 }
 
+async function atomicWrite(file, text) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeUtf8(temporary, text);
+    await fsp.rename(temporary, file);
+  } finally {
+    await fsp.rm(temporary, { force: true });
+  }
+}
+
+async function readGeminiHooks(file) {
+  if (!await statOptional(file)) return {};
+  try {
+    const parsed = JSON.parse(await readUtf8(file));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch (error) { throw new Error(`读取 hooks.json 失败 ${file}`, { cause: error }); }
+  throw new Error(`hooks.json 根节点必须为对象 ${file}`);
+}
+
 async function deployGeminiHooks(hooksJsonPath) {
-  let existing = {};
-  try { const p = JSON.parse(await readUtf8(hooksJsonPath)); if (p && typeof p === 'object' && !Array.isArray(p)) existing = p; } catch {}
+  const existing = await readGeminiHooks(hooksJsonPath);
   delete existing['harness-after-tool'];
   await writeUtf8IfChanged(hooksJsonPath, JSON.stringify({
     ...existing,
@@ -571,49 +763,92 @@ export function validateDailySidecarGrants(sidecarObj) {
     g.some((s) => s.startsWith('command(')) && g.filter((s) => s.startsWith('read_file(')).length === 3 && g.some((s) => s.startsWith('write_file('));
 }
 
-async function runRestore(magpieExe) {
-  const snapDir = path.join(CONTROL_ROOT, 'backups', 'initial-snapshot');
-  const manifestPath = path.join(snapDir, 'manifest.json');
-  if (!await pathExists(manifestPath)) throw new Error(`未找到备份清单: ${manifestPath}`);
-  const manifest = JSON.parse(await readUtf8(manifestPath));
-  const restored = await Promise.allSettled(manifest.items.map(async (item) => {
-    if (item.id === 'gemini-sidecars-dir') return;
-    if (item.existed && item.backupRel) {
-      const backupPath = path.join(snapDir, item.backupRel);
-      if (!await pathExists(backupPath)) throw new Error(`备份文件缺失: ${backupPath}`);
-      if (item.type === 'dir') { await fsp.rm(item.src, { recursive: true, force: true }); await fsp.cp(backupPath, item.src, SNAPSHOT_COPY_OPTIONS); }
-      else { await ensureDir(path.dirname(item.src)); await fsp.copyFile(backupPath, item.src); }
-      return `[Restore] 已还原: ${item.src}`;
-    } else if (!item.existed) {
-      if (item.id === 'gemini-sidecar-daily-reform') { if (!await fsp.lstat(item.src).catch(() => null)) return; await fsp.rm(item.src, { force: true }); }
-      else if (!await removePathIfPresent(item.src)) return;
-      return `[Restore] 已清理新增文件: ${item.src}`;
+async function runRestore(magpieExe, magpieDir) {
+  const validated = await validateSnapshot(magpieDir);
+  const deployed = await statOptional(deploymentRecord) ? JSON.parse(await readUtf8(deploymentRecord)) : null;
+  const items = [];
+  const conflicts = [];
+  for (const item of validated) {
+    if (deployed && !Object.hasOwn(deployed, item.id)) {
+      if (item.id === 'gemini-sidecar-daily-reform') continue;
+      throw new Error(`部署记录缺少 ${item.id}`);
     }
-  }));
-  for (const r of restored) { if (r.status === 'rejected') throw r.reason; if (r.value) console.log(r.value); }
-  const ids = new Set(manifest.items.map((i) => i.id));
-  if (!ids.has('gemini-skills-dir') || !ids.has('codex-skills-dir') || !ids.has('codex-agents-dir')) {
-    const subFiles = (await fsp.readdir(path.join(KIT_ROOT, 'assets', 'subagents'))).filter((f) => f.endsWith('.md'));
-    await Promise.all([
-      ...SKILL_NAMES.flatMap((n) => [path.join(HOME, '.gemini', 'config', 'skills', n), path.join(HOME, '.codex', 'skills', n)]),
-      ...subFiles.flatMap((f) => [path.join(HOME, '.codex', 'agents', f), path.join(HOME, '.codex', 'agents', `${path.basename(f, '.md')}.toml`)]),
-    ].map(removePathIfPresent));
+    if (deployed) {
+      const digest = await currentDigest(item.src);
+      if (digest === (item.digest ?? null) && (!item.existed || item.digest)) continue;
+      if (digest && digest !== deployed[item.id]) conflicts.push(item.src);
+    }
+    items.push(item);
   }
-  const claudeBackup = path.join(snapDir, 'claude-managed');
-  if (await pathExists(claudeBackup)) await fsp.cp(claudeBackup, path.join(HOME, '.claude'), { ...SNAPSHOT_COPY_OPTIONS, verbatimSymlinks: true });
-  runMagpieSync(magpieExe);
-  await Promise.all([removePathIfPresent(path.join(CONTROL_ROOT, 'hooks')), removePathIfPresent(path.join(CONTROL_ROOT, 'scripts'))]);
-  console.log('[Restore] 已完整还原到修改前的初始状态！');
+  if (conflicts.length) throw new Error(`以下受管项在部署后发生变化，请先保留并合并修改，再恢复部署版本后重试\n${conflicts.join('\n')}`);
+  const claudeDir = path.join(snapshotRoot, 'claude-managed');
+  if (await statOptional(claudeDir)) {
+    const files = ['settings.json', 'rules/harness-redlines.md', ...SKILL_NAMES.map((name) => `skills/${name}`),
+      ...fs.readdirSync(path.join(KIT_ROOT, 'assets', 'subagents')).filter((name) => name.endsWith('.md')).map((name) => `agents/${name}`)];
+    for (const file of files) {
+      const backupEntry = await statOptional(path.join(claudeDir, file));
+      if (backupEntry) items.push({ src: path.join(HOME, '.claude', file), type: backupEntry.isDirectory() ? 'dir' : 'file', existed: true, backupRel: `claude-managed/${file}` });
+    }
+  }
+  const staged = [];
+  const transaction = randomUUID();
+  try {
+    for (const item of items) {
+      const current = await statOptional(item.src);
+      if (!current && !item.existed) continue;
+      if (current?.isDirectory() && item.type !== 'dir') throw new Error(`恢复目标类型冲突 ${item.src}`);
+      const change = { ...item, current, temp: `${item.src}.${transaction}.tmp`, previous: `${item.src}.${transaction}.previous` };
+      staged.push(change);
+      if (item.existed) {
+        await ensureDir(path.dirname(item.src));
+        await fsp.cp(path.join(snapshotRoot, item.backupRel), change.temp, SNAPSHOT_COPY_OPTIONS);
+      }
+    }
+    for (const change of staged) {
+      if (change.current) await fsp.rename(change.src, change.previous);
+      change.started = true;
+      if (change.existed) await fsp.rename(change.temp, change.src);
+    }
+    runMagpieSync(magpieExe, { preserveClaudeMd: true });
+  } catch (error) {
+    const failures = [];
+    for (const change of staged.reverse()) {
+      try {
+        if (change.started) {
+          await removePathIfPresent(change.src);
+          if (change.current) await fsp.rename(change.previous, change.src);
+        }
+        await removePathIfPresent(change.temp);
+      } catch (failure) { failures.push(failure); }
+    }
+    if (failures.length) throw new AggregateError([error, ...failures], `还原回滚未完成，请保留 ${transaction}.previous 文件`);
+    throw error;
+  }
+  for (const change of staged) if (change.current) await removePathIfPresent(change.previous);
+  await removePathIfPresent(deploymentRecord);
+  console.log('[Restore] 已还原快照中的受管项');
 }
 
 async function main() {
-  const { mode, force, withDailySidecar } = parseArgs(process.argv);
+  const { mode, force, withDailySidecar, skipRg } = parseArgs(process.argv);
   const magpieExe = findMagpieExe(), magpieDir = getMagpieDataDir(magpieExe);
   if (!magpieExe && mode !== 'backup') throw new Error('未找到 Magpie 同步程序。');
-  if (mode === 'backup') await runBackup(magpieExe, magpieDir);
-  else if (mode === 'deploy') await runDeploy(magpieExe, magpieDir, { force, withDailySidecar });
-  else if (mode === 'restore') await runRestore(magpieExe);
-  else throw new Error(`未知模式: ${mode}`);
+  if (!['backup', 'deploy', 'restore'].includes(mode)) throw new Error(`未知模式: ${mode}`);
+  await ensureDir(CONTROL_ROOT);
+  const lock = path.join(CONTROL_ROOT, 'config.lock');
+  const handle = await fsp.open(lock, 'wx').catch((error) => {
+    if (error.code === 'EEXIST') throw new Error(`配置操作已锁定 ${lock}，请确认其他进程状态`);
+    throw error;
+  });
+  try {
+    await handle.writeFile(String(process.pid));
+    if (mode === 'backup') await runBackup(magpieExe, magpieDir);
+    else if (mode === 'deploy') await runDeploy(magpieExe, magpieDir, { force, withDailySidecar, skipRg });
+    else await runRestore(magpieExe, magpieDir);
+  } finally {
+    await handle.close();
+    await fsp.unlink(lock);
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) main().catch((e) => { console.error(e); process.exitCode = 1; });

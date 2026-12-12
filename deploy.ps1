@@ -6,7 +6,7 @@ $KitRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Engine = Join-Path $KitRoot "scripts\apply-config.mjs"
 
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  [Console]::Error.WriteLine("未检测到 Node.js，请先安装 Node.js (>= 18) 后再运行 deploy.ps1。")
+  [Console]::Error.WriteLine("未检测到 Node.js，请先安装 Node.js (>= 18.19) 后再运行 deploy.ps1。")
   exit 1
 }
 

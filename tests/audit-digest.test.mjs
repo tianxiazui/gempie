@@ -119,7 +119,8 @@ try {
   fs.writeFileSync(
     telemetryPath,
     [
-      JSON.stringify({ timestamp: '2000-01-01T23:59:59.999Z', action: 'judge', exit_code: 0 }),
+      JSON.stringify({ timestamp: '2000-01-01T23:59:59.999Z', action: 'judge', exit_code: 0, judge_passed: true }),
+      JSON.stringify({ timestamp: '2999-01-01T00:00:00.000Z', action: 'judge', judge_passed: true }),
       '{"timestamp":',
       JSON.stringify({ timestamp: 'invalid', action: 'judge', exit_code: 0 }),
       JSON.stringify({ timestamp: 0, action: 'judge', exit_code: 0 }),
@@ -128,11 +129,11 @@ try {
         usage: { input_tokens: 1_000_000, cached_input_tokens: 400_000, output_tokens: 135_000 },
       }),
       JSON.stringify({
-        timestamp: '2000-01-02T00:01:00.000Z', action: 'judge', exit_code: 0, model: 'model-a',
+        timestamp: '2000-01-02T00:01:00.000Z', action: 'judge', exit_code: 0, judge_passed: true, model: 'model-a',
         usage: { input_tokens: 9_000_000, uncached_input_tokens: 500_000, cached_input_tokens: 300_000, output_tokens: 25_000 },
       }),
       JSON.stringify({
-        timestamp: '2000-01-02T00:02:00.000Z', action: 'judge', exit_code: 3,
+        timestamp: '2000-01-02T00:02:00.000Z', action: 'judge', exit_code: 3, judge_passed: false,
         usage: { input_tokens: 300_000, cached_input_tokens: 500_000, output_tokens: -35_000 },
       }),
     ].join('\n') + '\n',
@@ -140,6 +141,17 @@ try {
   );
 
   const env = { ...process.env, GEMPIE_HOME: tmpHarness };
+  const runAt = (timestamp, mode) => JSON.parse(execFileSync(process.execPath, [
+    '--import', `data:text/javascript,Date.now=()=>${Date.parse(timestamp)}`,
+    digestScript, '--brain-dir', tmpBrain, mode,
+  ], { encoding: 'utf8', env }));
+  const beforeBoundary = runAt(windowStart, '--commit');
+  assert.equal(beforeBoundary.telemetry_summary.record_count, 1);
+  assert.equal(beforeBoundary.telemetry_summary.judge_calls, 1);
+  const afterBoundary = runAt('2000-01-02T00:00:00.001Z', '--dry-run');
+  assert.equal(afterBoundary.telemetry_summary.record_count, 1);
+  assert.equal(afterBoundary.telemetry_summary.worker_calls, 1);
+  fs.unlinkSync(cursorPath);
   for (const previousRunAt of [null, 'invalid']) {
     if (previousRunAt !== null) {
       fs.writeFileSync(cursorPath, JSON.stringify({ last_run_at: previousRunAt, conversations: {}, tasks: {} }), 'utf8');
@@ -161,8 +173,22 @@ try {
   );
   const preparedEnv = { ...env, GEMPIE_HOME: path.join(tmpHarness, 'prepared') };
   const collect = (...args) => JSON.parse(execFileSync(process.execPath, [digestScript, '--brain-dir', tmpBrain, ...args], { encoding: 'utf8', env: preparedEnv }));
+  const expectFailure = (pattern, ...args) => assert.throws(() => collect(...args), (error) => {
+    assert.equal(error.status, 1);
+    const failure = JSON.parse(error.stdout);
+    assert.equal(failure.ok, false);
+    assert.match(failure.message, pattern);
+    return true;
+  });
+  for (const option of ['--max-sessions', '--max-sessions=', '--max-sessions=0', '--max-sessions=-1',
+    '--max-sessions=1.5', '--max-sessions=2abc', '--max-sessions=1e2', '--max-sessions=9007199254740992']) {
+    expectFailure(/--max-sessions/, option, '--commit');
+  }
+  assert.equal(fs.existsSync(path.join(preparedEnv.GEMPIE_HOME, 'runtime', 'audit-cursor.json')), false);
   const batch = collect('--prepare');
   assert.ok(batch.has_updates);
+  expectFailure(/--ack/, '--commit');
+  assert.equal(fs.existsSync(batch.cursor_path), false);
   assert.deepEqual(collect('--prepare'), batch);
   assert.throws(() => collect('--ack', batch.batch_id));
   fs.mkdirSync(path.dirname(batch.report_path), { recursive: true });
@@ -244,6 +270,14 @@ try {
   assert.equal(telemetryOnlyRun.telemetry_summary.judge_pass_rate_pct, null);
   assert.equal(telemetryOnlyRun.has_updates, false);
   assert.equal(telemetryOnlyRun.recommended_status, 'NO_CHANGE');
+
+  fs.appendFileSync(telemetryPath, [undefined, 'true', 1, false, true].map((judge_passed) =>
+    JSON.stringify({ timestamp: secondRun.window.current_run_at, action: 'judge', exit_code: 0, judge_passed })
+  ).join('\n') + '\n');
+  const mixed = runAt('2100-01-01T00:00:00.000Z', '--dry-run').telemetry_summary;
+  assert.equal(mixed.judge_calls, 5);
+  assert.equal(mixed.judge_pass_count, 1);
+  assert.equal(mixed.judge_pass_rate_pct, 20);
 
   const acceptanceConv = path.join(tmpBrain, 'conv-acceptance', '.system_generated', 'logs');
   fs.mkdirSync(acceptanceConv, { recursive: true });

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { KIT_ROOT, makeTempDir, rmTempDir, writeFile } from './helpers/fixture.mjs';
@@ -7,11 +8,14 @@ import { KIT_ROOT, makeTempDir, rmTempDir, writeFile } from './helpers/fixture.m
 const BEFORE_GUARD = path.join(KIT_ROOT, 'assets', 'hooks', 'before-tool-guard.js');
 const SESSION_START = path.join(KIT_ROOT, 'assets', 'hooks', 'session-start.js');
 
-function runHook(script, payload, { cwd = KIT_ROOT, env = {} } = {}) {
+function runHook(script, payload, { cwd = KIT_ROOT, env = {}, cli = true } = {}) {
+  const childEnv = { ...process.env, ...env };
+  delete childEnv.NODE_TEST_CONTEXT;
   try {
-    const out = execFileSync(process.execPath, [script, '--cli'], {
+    const out = execFileSync(process.execPath, cli ? [script, '--cli'] : [script], {
       cwd,
-      env: { ...process.env, ...env },
+      env: childEnv,
+      timeout: 12000,
       input: JSON.stringify(payload),
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -55,20 +59,27 @@ test('before-tool-guard: 拦截写操作新增 skip 或删除测试断言', () =
   assert.equal(skipRes.code, 2);
 });
 
-test('session-start: 在不同环境下均正常输出 JSON 上下文', () => {
+test('session-start: JSON 注入和命令行均返回指定工作区及活动任务', () => {
   const tmp = makeTempDir('mhk-hook-ss-');
   try {
-    writeFile(path.join(tmp, 'README.md'), 'hi\n');
-    const out = execFileSync(process.execPath, [SESSION_START], {
-      cwd: tmp,
-      env: { ...process.env, GEMPIE_HOME: tmp },
-      input: JSON.stringify({ session_id: 's1', cwd: tmp }),
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    const parsed = JSON.parse(out);
-    assert.ok(parsed.hookSpecificOutput || parsed.systemMessage !== undefined || typeof parsed === 'object');
+    const workspace = path.join(tmp, '工作区');
+    writeFile(path.join(workspace, 'README.md'), 'hi\n');
+    const plans = path.join(tmp, 'runtime', 'plans');
+    const key = fs.realpathSync.native(workspace).replace(/\\/g, '/');
+    const workspaceKey = process.platform === 'win32' ? key.toLowerCase() : key;
+    writeFile(path.join(plans, 'handoff-index.json'), JSON.stringify({ byWorkspace: { [workspaceKey]: 'task-1' } }));
+    writeFile(path.join(plans, 'active', 'task-1.state.json'), '{"phase":"EXEC"}');
+    const options = { cwd: tmp, env: { GEMPIE_HOME: tmp } };
+    const result = runHook(SESSION_START, { cwd: workspace }, { ...options, cli: false });
+    assert.equal(result.code, 0, result.stderr);
+    const { injectSteps } = JSON.parse(result.stdout);
+    assert.equal(injectSteps.length, 1);
+    const summary = injectSteps[0].systemMessage.systemMessage;
+    assert.ok(summary.startsWith(`[Harness SessionStart] 工作目录: ${workspace} | Node: ${process.version}\n`));
+    assert.match(summary, /任务单 task-1 \(phase=EXEC\)/);
+    const cli = runHook(SESSION_START, { workspacePaths: [workspace] }, options);
+    assert.equal(cli.code, 0, cli.stderr);
+    assert.equal(cli.stdout, `${summary}\n`);
   } finally {
     rmTempDir(tmp);
   }

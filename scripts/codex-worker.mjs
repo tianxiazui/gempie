@@ -34,6 +34,7 @@ import {
   detectWindowsSandboxMode,
   findCodexBinary,
   findPathExecutable,
+  findRipgrepBinary,
   hasRipgrepInstalled,
   loadCatalogModelSlugs,
   loadMagpieAgentPresets,
@@ -41,7 +42,7 @@ import {
   resolveAgentPreset,
   resolveEffectiveWorkerConfig,
 } from './worker-runtime.mjs';
-import { executeWorkerPool, runPipelineCore, validateWorkerPlans } from './dag-scheduler.mjs';
+import { executeWorkerPool, planWorkerBatches, runPipelineCore, validateWorkerPlans } from './dag-scheduler.mjs';
 
 const { CONTROL_ROOT, LOGS_DIR, TELEMETRY_LOG_PATH } = getHarnessPaths();
 const SUBCOMMANDS = new Set(['probe', 'agents', 'run', 'parallel', 'research', 'judge', 'precheck', 'gate', 'pipeline', 'rework', 'stats', 'help']);
@@ -104,9 +105,12 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
   });
   const attemptSummaryFile = path.join(LOGS_DIR, `${baseName}-attempt-${nextAttempt}-${tag}${num}-summary.md`);
   const attemptRunLogFile = path.join(LOGS_DIR, `${baseName}-attempt-${nextAttempt}-${tag}${num}-run.log`);
+  const rgHint = !opts.rawSpec && !hasRipgrepInstalled()
+    ? '[环境提示: 本机未安装 rg (ripgrep)，检索代码请直接使用 git grep 或 PowerShell Select-String，不要调用 rg]\n'
+    : '';
   const promptInput = opts.rawSpec
     ? specContent
-    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}\n${specContent}`;
+    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${rgHint}\n${specContent}`;
 
   return {
     id: label,
@@ -115,7 +119,10 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     label,
     spec_file: item.specFile,
     scope_entries: extractScopeEntries(specContent),
-    agent_preset: agentPreset ? { name: agentPreset.name, model: agentPreset.model, healthy: agentPreset.healthy } : null,
+    agent_preset: agentPreset ? {
+      name: agentPreset.name, model: agentPreset.model, healthy: agentPreset.healthy,
+      developer_instructions: agentPreset.developer_instructions,
+    } : null,
     effective_model: wCfg.effectiveModel,
     model_for_cli: wCfg.modelForCli,
     effective_effort: wCfg.effectiveEffort,
@@ -154,6 +161,7 @@ function cmdProbe(flags) {
     codex_bin: codex.bin,
     version: codex.version,
     ripgrep: hasRipgrepInstalled({ noCache }),
+    ripgrep_bin: findRipgrepBinary({ noCache }),
     magpie,
     windows_sandbox: detectWindowsSandboxMode(codexHome),
     concurrency_config: conc,
@@ -294,6 +302,10 @@ async function executeAction(actionName, flags, boundTask = null) {
     item, idx, specContent: specContents[idx], workDir, baseName, nextAttempt, codexHome, cfgTable, opts, actionName, tag,
   }));
   validateWorkerPlans(workers, flags['allow-overlap']);
+  const plan = actionName === 'parallel'
+    ? planWorkerBatches(workers, concCfg, flags['allow-coarse-slice'])
+    : { max_concurrent: Math.min(workers.length, concCfg.max_concurrent) };
+  if (plan.code) return plan;
   if (flags.reviewContext) {
     for (const worker of workers) worker.prompt_input += `\n${flags.reviewContext}`;
   }
@@ -303,7 +315,7 @@ async function executeAction(actionName, flags, boundTask = null) {
       action: `${actionName}-dry-run`,
       task_id: task?.task_id || null,
       work_dir: workDir,
-      max_concurrent: Math.min(workers.length, concCfg.max_concurrent),
+      ...plan,
       configured_max_concurrent: concCfg.max_concurrent,
       max_concurrent_source: concCfg.max_concurrent_source,
       channel: concCfg.channel,
@@ -322,7 +334,7 @@ async function executeAction(actionName, flags, boundTask = null) {
     workers,
     workDir,
     task,
-    maxConcurrent: concCfg.max_concurrent,
+    maxConcurrent: plan.max_concurrent,
     channel: concCfg.channel,
     gatewayUrl: concCfg.gateway_url,
     codexBin,
@@ -336,6 +348,7 @@ async function executeAction(actionName, flags, boundTask = null) {
 
   const failed = poolOut.results.filter((r) => r.exit_code !== 0);
   const payload = {
+    ...plan,
     action: actionName,
     task_id: task?.task_id || null,
     work_dir: workDir,
@@ -397,6 +410,15 @@ async function runGate(flags) {
   return { action: 'gate', verify, judge, archive, ok: archive?.ok ?? true, exit_code: archive?.exit_code ?? 0, code: archive?.code };
 }
 
+function pipelineReviewers(task, judgeTier, override) {
+  if (override) return { agent: override };
+  if (judgeTier === 'fast') return { agent: 'contract-checker' };
+  const frontend = task.scope.filter((entry) => /\.(?:jsx|tsx|vue|svelte|css|scss|html)$/i.test(entry));
+  if (!frontend.length) return { agent: 'backend-code-reviewer' };
+  if (frontend.length === task.scope.length) return { agent: 'frontend-code-reviewer' };
+  return { spec: ['backend-code-reviewer', 'frontend-code-reviewer'].map((agent) => `${agent}:${task.plan_path}`) };
+}
+
 async function cmdPipeline(flags) {
   const task = resolveHandoffTask(flags);
   const magpie = probeMagpieCodex({ noCache: Boolean(flags['no-probe-cache']) });
@@ -423,14 +445,13 @@ async function cmdPipeline(flags) {
     fallbackSpecs: parseParallelSpecs(flags).map(({ agentName, specFile }) => agentName ? `${agentName}:${specFile}` : specFile),
     dryRun: Boolean(flags['dry-run']),
     allowOverlap: Boolean(flags['allow-overlap']),
+    allowCoarseSlice: Boolean(flags['allow-coarse-slice']),
     autoFix: !flags['no-auto-fix'] && (flags['auto-fix'] ?? dag.auto_fix ?? (tier !== 'L0')),
     maxFixRounds,
     autoArchive: !flags['no-archive'] && Boolean(flags['auto-archive'] || dag.auto_archive),
     runJudgeFn: tier === 'L0' || judgeTier === 'skip' ? null : (current) => runJudge(current, {
       task: current.task_id, channel: flags.channel, 'codex-bin': flags['codex-bin'],
-      agent: flags['judge-agent'] || (judgeTier === 'fast' ? 'contract-checker' :
-        current.scope.length && current.scope.every((entry) => /\.(?:jsx|tsx|vue|svelte|css|scss|html)$/i.test(entry)) ?
-          'frontend-code-reviewer' : 'backend-code-reviewer'),
+      ...pipelineReviewers(current, judgeTier, flags['judge-agent']),
       fast: judgeTier === 'fast',
     }),
     concurrencyCfg: concCfg,
@@ -483,4 +504,4 @@ if (isCliMain) {
   main().catch((err) => failCli(err.workflowCode || 'CODEX_WORKER_FATAL', err?.message || String(err), {}, err.workflowCode ? 2 : 1));
 }
 
-export { probeMagpieCodex, findCodexBinary, hasRipgrepInstalled, findPathExecutable, loadCatalogModelSlugs, runWithConcurrency };
+export { probeMagpieCodex, findCodexBinary, findRipgrepBinary, hasRipgrepInstalled, findPathExecutable, loadCatalogModelSlugs, runWithConcurrency };

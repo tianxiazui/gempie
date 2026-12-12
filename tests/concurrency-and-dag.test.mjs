@@ -61,6 +61,39 @@ test('PathLeaseTable: 读共享并发，互不重叠写并发，重叠写串行�
   assert.equal(maxSameOverlap, 1, '同路径写必须严格互斥');
 });
 
+test('独立工作副本对重复路径只提交一次，并拒绝覆盖并发修改', (context) => {
+  const ws = makeTempDir('mhk-overlay-dedup-');
+  context.after(() => rmTempDir(ws));
+  const source = path.join(ws, 'a.txt');
+  writeFile(source, 'base');
+  const scopeFiles = ['a.txt', './a.txt'];
+  if (process.platform === 'win32') scopeFiles.push('A.txt');
+  const overlay = createHardlinkOverlay(ws, scopeFiles);
+  context.after(() => overlay.cleanup());
+  assert.equal(overlay.baseHashes.size, 1);
+  writeFile(path.join(overlay.overlayDir, 'a.txt'), 'staged');
+  const reversed = [...scopeFiles].reverse();
+  assert.deepEqual(commitHardlinkOverlay(ws, overlay, reversed), [path.basename(reversed[0])]);
+  assert.equal(fs.readFileSync(source, 'utf8'), 'staged');
+
+  const concurrent = createHardlinkOverlay(ws, scopeFiles);
+  context.after(() => concurrent.cleanup());
+  writeFile(path.join(concurrent.overlayDir, 'a.txt'), 'pending');
+  writeFile(source, 'external');
+  assert.throws(() => commitHardlinkOverlay(ws, concurrent, scopeFiles), /OVERLAY_CAS_CONFLICT/);
+  assert.equal(fs.readFileSync(source, 'utf8'), 'external');
+
+  const nestedSource = path.join(ws, 'dir', 'a.txt');
+  writeFile(nestedSource, 'nested-base');
+  const nestedPaths = ['dir/a.txt', 'dir/./a.txt', 'dir//a.txt'];
+  const nestedOverlay = createHardlinkOverlay(ws, nestedPaths);
+  context.after(() => nestedOverlay.cleanup());
+  assert.equal(nestedOverlay.baseHashes.size, 1);
+  writeFile(path.join(nestedOverlay.overlayDir, 'dir', 'a.txt'), 'nested-staged');
+  assert.deepEqual(commitHardlinkOverlay(ws, nestedOverlay, [...nestedPaths].reverse()), ['dir/a.txt']);
+  assert.equal(fs.readFileSync(nestedSource, 'utf8'), 'nested-staged');
+});
+
 test('NTFS Hardlink Overlay: 零拷贝隔离修改并原子回写且不污染工作区', () => {
   const ws = makeTempDir('mhk-overlay-ws-');
   try {
@@ -124,6 +157,22 @@ test('50x 并发核压测: 150 路 Direct HTTP 并发 + Luna 强制 max + 内存
   }
 });
 
+test('AIMD 窗口向下取整减半，最低为 1，每连续成功四次恢复一路', async () => {
+  const limiter = new AimdConcurrencyLimiter(10);
+  await limiter.run(async ({ onRateLimit }) => {
+    for (const expected of [5, 2, 1, 1]) {
+      onRateLimit();
+      assert.equal(limiter.window, expected);
+    }
+  });
+  for (let successes = 2; successes <= 40; successes++) {
+    await limiter.run(async () => {});
+    assert.equal(limiter.window, Math.min(10, 1 + Math.floor(successes / 4)));
+  }
+  assert.equal(limiter.backoffEvents, 4);
+  assert.equal(limiter.inFlight, 0);
+});
+
 test('AIMD 自适应并发控制: 遇 429 精确减半退避并恢复', async () => {
   const server = await startMockResponsesServer({ delayMs: 20, fail429Count: 2 });
   const ws = makeTempDir('mhk-aimd-');
@@ -150,8 +199,12 @@ test('AIMD 自适应并发控制: 遇 429 精确减半退避并恢复', async ()
         onRetry: onRateLimit,
       }),
     });
+    assert.equal(out.results.length, nodes.length);
     assert.ok(out.results.every((r) => r.exit_code === 0));
-    assert.ok(out.backoff_events >= 2, `应当触发 429 AIMD 退避 (实际 ${out.backoff_events})`);
+    assert.equal(server.getMetrics().totalRequests, nodes.length + 2);
+    assert.equal(out.backoff_events, 2);
+    assert.equal(out.peak_in_flight, 10);
+    assert.equal(out.final_window, 5);
   } finally {
     await server.close();
     rmTempDir(ws);

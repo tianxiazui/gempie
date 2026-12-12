@@ -387,7 +387,7 @@ function formatTelemetryUsage({ uncached, cached, output }) {
   };
 }
 
-function summarizeAuditTelemetry(records, { sinceMs = null, changedTasks = [] } = {}) {
+function summarizeAuditTelemetry(records, { sinceMs, untilMs, changedTasks }) {
   const totals = { uncached: 0, cached: 0, output: 0 };
   const models = new Map();
   let recordCount = 0;
@@ -398,12 +398,12 @@ function summarizeAuditTelemetry(records, { sinceMs = null, changedTasks = [] } 
     if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
     if (typeof record.timestamp !== 'string') continue;
     const ts = Date.parse(record.timestamp);
-    if (!Number.isFinite(ts) || (sinceMs !== null && ts < sinceMs)) continue;
+    if (!Number.isFinite(ts) || ts >= untilMs || (sinceMs !== null && ts < sinceMs)) continue;
 
     recordCount++;
     if (record.action === 'judge') {
       judgeCalls++;
-      if (record.exit_code === 0) judgePassCount++;
+      if (record.judge_passed === true) judgePassCount++;
     }
 
     const usage = record.usage ?? {};
@@ -472,7 +472,11 @@ function main() {
     typeof flags['brain-dir'] === 'string' && flags['brain-dir'].trim()
       ? path.resolve(flags['brain-dir'].trim())
       : DEFAULT_BRAIN_DIR;
-  const maxSessions = Math.max(1, Number.parseInt(String(flags['max-sessions'] || '20'), 10) || 20);
+  const rawMaxSessions = flags['max-sessions'] ?? '20';
+  const maxSessions = Number(rawMaxSessions);
+  if (!/^\d+$/.test(rawMaxSessions) || !Number.isSafeInteger(maxSessions) || maxSessions < 1) {
+    throw new Error('--max-sessions 必须为安全整数范围内的正整数');
+  }
   const shouldCommit = Boolean(flags.commit) && !Boolean(flags['dry-run']);
   if ((flags.prepare && (flags.commit || flags.ack || flags['dry-run'])) ||
       (flags.ack && (flags.commit || flags['dry-run'] || typeof flags.ack !== 'string'))) {
@@ -500,7 +504,8 @@ function main() {
     fs.rmSync(pendingFile, { force: true });
     return succeed({ action: 'ack', committed: true, batch_id: flags.ack });
   }
-  if (fs.existsSync(pendingFile) && (flags.prepare || shouldCommit)) {
+  if ((flags.prepare || shouldCommit) && fs.existsSync(pendingFile)) {
+    if (shouldCommit) throw new Error('存在待确认巡检批次，禁止 --commit，请先使用 --ack <batch_id> 确认');
     return succeed(JSON.parse(fs.readFileSync(pendingFile, 'utf8')).digest);
   }
   const previousRunMs = Date.parse(cursor.last_run_at);
@@ -567,7 +572,9 @@ function main() {
   );
   const staleActiveTasks = activeScan.staleActive;
   const hasUpdates = matchedConversations.length > 0 || changedTasks.length > 0;
-  const telemetrySummary = summarizeAuditTelemetry(readJsonLinesSafe(TELEMETRY_LOG_PATH), { sinceMs, changedTasks });
+  const telemetrySummary = summarizeAuditTelemetry(readJsonLinesSafe(TELEMETRY_LOG_PATH), {
+    sinceMs, untilMs: nowMs, changedTasks,
+  });
 
   const nextCursor = { ...cursor, last_run_at: nowIso, conversations: nextConvs, tasks: nextTasks };
   if (shouldCommit || (flags.prepare && !hasUpdates)) saveCursor(nextCursor);

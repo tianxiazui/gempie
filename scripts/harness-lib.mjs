@@ -314,8 +314,8 @@ export function ensureTomlSectionKey(text, sectionName, keyName, defaultValue, {
       if (secIdx >= 0) { nextSecIdx = i; break; }
       if (t === secHeader) secIdx = i;
     } else if (secIdx >= 0) {
-      const m = t.match(/^([A-Za-z0-9_.-]+)\s*=/);
-      if (m && m[1] === keyName) {
+      const m = t.match(/^("[A-Za-z0-9_.-]+"|'[A-Za-z0-9_.-]+'|[A-Za-z0-9_.-]+)\s*=/);
+      if (m && unquoteTomlValue(m[1]) === keyName) {
         if (!overwrite) return { text, updated: false, value: unquoteTomlValue(t.slice(t.indexOf('=') + 1)) };
         lines[i] = `${keyName} = ${JSON.stringify(String(defaultValue))}`;
         return { text: lines.join(eol), updated: true, value: String(defaultValue) };
@@ -415,7 +415,7 @@ export function readMagpieLibrarySubagentModels(libraryJsonPath) {
     const model = String(entry.model || '').trim();
     const agents = Array.isArray(entry.agents) ? entry.agents : null;
     if (name && model && !CLAUDE_MODEL_RE.test(model) && (!agents || agents.includes('codex'))) {
-      models.set(name.toLowerCase(), { name, model, agents });
+      models.set(name.toLowerCase(), { name, model, agents, prompt: typeof entry.prompt === 'string' ? entry.prompt.trim() : '' });
     }
   }
   return models;

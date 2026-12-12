@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
 const DEFAULT_TIMEOUT_SEC = 300;
+const MAX_PARALLEL_CHECKS = 8;
 const ignoredDirs = new Set(['node_modules', 'dist', 'build', 'target', 'vendor', 'tests', 'test', 'fixtures', '__pycache__', 'assets', 'scripts', 'docs']);
 const manifests = ['package.json', 'go.mod', 'Cargo.toml', 'pyproject.toml', 'requirements.txt'];
 const webDirs = ['web', 'frontend', 'public', 'static'];
@@ -161,11 +162,10 @@ function selectChangedStacks(stacks, changedFiles) {
   return chosen.some((s) => s.parallelChecks.length || s.serialSteps.length) ? { selected: chosen, changedFiles } : full;
 }
 
-function collectJsFiles(dir, { recursive = true, limit = 30 } = {}) {
+function collectJsFiles(dir, { recursive = true } = {}) {
   const files = [];
   function visit(subdir) {
     for (const entry of readEntries(path.join(dir, subdir))) {
-      if (files.length >= limit) break;
       const file = path.posix.join(subdir, entry.name);
       if (entry.isFile() && jsFile.test(entry.name)) files.push(file);
       if (recursive && entry.isDirectory() && !entry.name.startsWith('.') && !ignoredDirs.has(entry.name)) visit(file);
@@ -188,18 +188,30 @@ function fastChecks(stack, changedFiles) {
     }
   }
   if (stack.name === 'WebJS' || stack.name === 'JSCheck') {
-    const jsChanges = [...new Set(files.filter((f) => jsFile.test(f) && fs.existsSync(path.join(stack.cwd, f))))].sort().slice(0, 30);
+    const jsChanges = [...new Set(files.filter((f) => jsFile.test(f) && fs.existsSync(path.join(stack.cwd, f))))].sort();
     if (jsChanges.length) return jsChecks(jsChanges);
   }
   return stack.parallelChecks;
+}
+
+function readConfigObject(file) {
+  let config;
+  try { config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
+  catch (error) { throw new Error(`${file}: ${error.message}`); }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${file}: 配置必须为对象`);
+  return config;
 }
 
 function detectManifestStacks(targetDir) {
   const stacks = [];
   const pkgPath = path.join(targetDir, 'package.json');
   if (fs.existsSync(pkgPath)) {
-    const pkg = readJsonSafe(pkgPath, {}) || {};
-    const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+    const pkg = readConfigObject(pkgPath);
+    const { scripts = {} } = pkg;
+    if (!scripts || typeof scripts !== 'object' || Array.isArray(scripts)) throw new Error(`${pkgPath}: scripts 必须为对象`);
+    for (const [name, command] of Object.entries(scripts)) {
+      if (typeof command !== 'string' || !command.trim()) throw new Error(`${pkgPath}: scripts.${name} 必须为非空字符串`);
+    }
     const runner = resolvePackageRunner(pkg, targetDir);
     const pChecks = [], sSteps = [], skSteps = [];
     if (scripts.typecheck) pChecks.push({ stage: 'Typecheck', cmd: runner.bin, args: [...runner.runArgs, 'typecheck'] });
@@ -209,7 +221,7 @@ function detectManifestStacks(targetDir) {
     if (scripts.test) pChecks.push({ stage: 'Test', cmd: runner.bin, args: [...runner.runArgs, 'test'] });
     if (scripts.build) sSteps.push({ stage: 'Build', cmd: runner.bin, args: [...runner.runArgs, 'build'] });
     if (scripts.verify) sSteps.push({ stage: 'ProjectVerify', cmd: runner.bin, args: [...runner.runArgs, 'verify'] });
-    stacks.push({ name: 'Node', parallelChecks: pChecks, serialSteps: sSteps, skippedSteps: skSteps });
+    if (pChecks.length || sSteps.length) stacks.push({ name: 'Node', parallelChecks: pChecks, serialSteps: sSteps, skippedSteps: skSteps });
   }
   if (fs.existsSync(path.join(targetDir, 'pyproject.toml')) || fs.existsSync(path.join(targetDir, 'requirements.txt'))) {
     const pChecks = [];
@@ -230,9 +242,7 @@ function configuredSteps(targetDir, changedFiles) {
   const configFile = path.join(targetDir, '.gempie-verify.json');
   if (!fs.existsSync(configFile)) return null;
   const invalid = (msg) => { throw new Error(`${configFile}: ${msg}`); };
-  let config;
-  try { config = JSON.parse(fs.readFileSync(configFile, 'utf8').replace(/^\uFEFF/, '')); } catch (e) { invalid(e.message); }
-  if (!config || typeof config !== 'object' || Array.isArray(config)) invalid('配置必须为对象');
+  const config = readConfigObject(configFile);
   const readSteps = (key) => {
     if (!Object.hasOwn(config, key)) return [];
     if (!Array.isArray(config[key])) invalid(`${key} 必须为数组`);
@@ -324,7 +334,7 @@ export function detectVerifyPlan(targetDir, forceSerial = false, { changedFiles,
   if (!configured && !forcePlan && stacks.length === 0 && planSteps.length) register('', { name: 'Plan', parallelChecks: [], serialSteps: planSteps, skippedSteps: [] });
   if (!configured && !forcePlan && stacks.length === 0) {
     const files = collectJsFiles(targetDir, { recursive: false });
-    for (const dir of ['web', 'src']) files.push(...collectJsFiles(path.join(targetDir, dir), { limit: 30 - files.length }).map((f) => `${dir}/${f}`));
+    for (const dir of ['web', 'src']) files.push(...collectJsFiles(path.join(targetDir, dir)).map((f) => `${dir}/${f}`));
     if (files.length) register('', { name: 'JSCheck', parallelChecks: jsChecks(files), serialSteps: [], skippedSteps: [] });
   }
   if (forcePlan) { stacks.length = 0; register('', { name: 'Plan', parallelChecks: [], serialSteps: planSteps, skippedSteps: [] }); }
@@ -340,7 +350,7 @@ export function detectVerifyPlan(targetDir, forceSerial = false, { changedFiles,
   }
   let planMergedCount = 0;
   let contractSource = configured ? 'config(.gempie-verify.json)' : forcePlan ? 'plan-override' : stacks.some((s) => s.name === 'Plan') ? 'plan-fallback' : stacks.length ? `auto(${stacks.map(contractStackLabel).join('+')})` : 'auto(PowerShell)';
-  const mergeable = stacks.filter((s) => !['Plan', 'PowerShell'].includes(s.name));
+  const mergeable = stacks.filter((s) => s.name !== 'Plan');
   if (!configured && !forcePlan && planMode === 'merge' && planSteps.length && mergeable.length) {
     const existing = new Set(mergeable.flatMap((s) => [...s.parallelChecks, ...s.serialSteps]).map((st) => formatStepCmd(st)));
     const additions = planSteps.filter((st) => !existing.has(formatStepCmd(st)));
@@ -362,6 +372,7 @@ const stepLocation = (step, targetDir = '') => {
 function runStepAsync(step, targetDir, timeoutSec = DEFAULT_TIMEOUT_SEC, signal) {
   const startedAt = Date.now();
   const env = { ...process.env, CI: 'true', NO_COLOR: '1', PAGER: 'cat' };
+  delete env.NODE_TEST_CONTEXT;
   return new Promise((resolve) => {
     let tempBuildDir = '', execArgs = step.args;
     if (step.goBuildTempOut) {
@@ -369,7 +380,7 @@ function runStepAsync(step, targetDir, timeoutSec = DEFAULT_TIMEOUT_SEC, signal)
       execArgs = ['build', '-o', tempBuildDir.endsWith(path.sep) ? tempBuildDir : `${tempBuildDir}${path.sep}`, ...step.args.slice(1)];
     }
     const cleanup = () => { if (tempBuildDir) { const d = tempBuildDir; tempBuildDir = ''; try { fs.rmSync(d, { recursive: true, force: true }); } catch {} } };
-    let child, settled = false, timedOut = false, aborted = false, output = '';
+    let child, timer, settled = false, timedOut = false, aborted = false, output = '';
     const finish = (code, extra = '') => {
       if (settled) return;
       settled = true; clearTimeout(timer); signal?.removeEventListener('abort', onAbort); cleanup();
@@ -381,7 +392,7 @@ function runStepAsync(step, targetDir, timeoutSec = DEFAULT_TIMEOUT_SEC, signal)
       const spec = buildWinCmdSpawn(step.cmd, execArgs);
       child = spawn(spec.cmd, spec.args, { cwd: step.cwd || targetDir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: spec.isWinCmd, detached: process.platform !== 'win32' });
     } catch (e) { return finish(1, e.message); }
-    const timer = timeoutSec > 0 ? setTimeout(() => { timedOut = true; terminateProcessTree(child).finally(() => finish(124, `\n[VerifyGate] STEP TIMEOUT (${timeoutSec}s)`)); }, timeoutSec * 1000) : null;
+    timer = timeoutSec > 0 ? setTimeout(() => { timedOut = true; terminateProcessTree(child).finally(() => finish(124, `\n[VerifyGate] STEP TIMEOUT (${timeoutSec}s)`)); }, timeoutSec * 1000) : null;
     timer?.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
@@ -473,7 +484,17 @@ async function main() {
   const results = plan.skipped_steps.map((s) => ({ stage: s.stage, command: formatStepCmd(s), ...stepLocation(s, targetDir), exit_code: 0, duration_ms: 0, output: '', skipped: true, skip_reason: s.skip_reason }));
   if (plan.parallel_checks.length > 0) {
     const ctrl = flags['no-fail-fast'] ? null : new AbortController();
-    results.push(...await Promise.all(plan.parallel_checks.map(async (s) => { const r = await runStepAsync(s, targetDir, timeoutSec, ctrl?.signal); if (r.exit_code !== 0 && !r.aborted) ctrl?.abort(); return r; })));
+    const pending = plan.parallel_checks.entries();
+    const completed = [];
+    const worker = async () => {
+      for (const [index, step] of pending) {
+        const result = await runStepAsync(step, targetDir, timeoutSec, ctrl?.signal);
+        completed[index] = result;
+        if (result.exit_code !== 0 && !result.aborted) ctrl?.abort();
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_CHECKS, plan.parallel_checks.length) }, worker));
+    results.push(...completed);
   }
   if (results.every((r) => r.exit_code === 0)) {
     for (const s of plan.serial_steps) { const r = await runStepAsync(s, targetDir, timeoutSec); results.push(r); if (r.exit_code !== 0) break; }
