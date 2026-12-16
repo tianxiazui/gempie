@@ -1,5 +1,33 @@
 # 修改记录
 
+## v1.2.0（2026 年 12 月 16 日）
+
+本版以 `3ebd888` (`v1.1.0`) 为基础，发布包为 `Gempie-20261216.zip`。
+
+### 执行通道与桌面隔离
+
+- 新增原生 Node.js WebSocket JSON-RPC v2 `app-server` 通道（`runAppServerWorker`），向 `thread/start` 传入 `ephemeral: true`、`approvalPolicy: "never"` 与 `config.notify: []`，使 Gempie 自动化任务不写入本地 `state_5.sqlite`、不在 Codex/ChatGPT 桌面端显示；`codex-worker parallel` 与 `pipeline` 默认开启 `ephemeral: true`（仅显式 `--persist-session` 时关闭）。
+- `acquireAppServerEndpoint` 通过 `collectCodexDisableArgs` 在启动 `codex app-server` 时禁用桌面 MCP 服务与内置插件，本地 `buildCodexArgs` 同步抑制审批与通知；进程退出时通过 `shutdownActiveAppServers` 自动回收拉起的 `app-server` 进程树。
+- 直连 HTTP 写通道启用 Responses API Structured Outputs（`HTTP_WRITE_RESPONSE_FORMAT`，严格 `json_schema`），支持 `expected_sha256: null` 与合法 `noop: true` 语义，继续拒绝非 noop 空补丁；只读 HTTP 默认轮次上限提升至 16 轮（`judge` 18 轮）、`read_range` 单次上限 400 行、倒数第 2 轮提示收敛，`auto` 模式下只读 HTTP 异常（含 429 额度、网络拒绝、超时、轮次耗尽）自动降级 CLI 重试一次。
+- 统一识别 `app-server` RPC 与 HTTP 429 额度错误为退出码 `75`（`CODEX_INFRA_QUOTA`）并触发 `onRateLimit` 回调。
+- `runCodexStreaming` 单独识别 `app-server` 通道、扣除并行工具执行耗时计算生成速率、自动注入 `GOCACHE`（Zero-Git 快照 `IGNORED_DIRS` 同步忽略 `.gocache` 与 `.gomodcache`）、修复子进程收到信号终止且退出码为 `null` 时按失败退出码 `1` 返回，并支持可选 `spawnFn` 故障注入；`recordWorkerTelemetry` 动态解析遥测日志路径以隔离单测写入；`normalizeDagNodes` 改为 `??` 保留合法数字 `0` 节点标识。
+
+### 调度、内核锁与交接评审
+
+- 新增 Windows 命名管道无文件内核锁（`resolveKernelLockEndpoint` / `acquireKernelLock` / `withKernelLock`），串行化跨进程裁判派发与状态提交，持锁进程异常终止后由内核自动释放且无锁文件残留。
+- `gate` 默认路由至异构裁判预设，支持 `--only-failed-dimensions` 仅复审未通过维度，强化四维裁判完整性校验、连续 `IMPL_FIX` 限制与跨轮写回令牌保护。
+- 未指定 `--raw-spec` 时自动注入无 `.git` 目录、PowerShell 5.1 语法与沙箱约束提示；交接单自动回填标题与目标、将工作区内绝对 Scope 路径转为相对路径，并在 `BLOCKED` 状态持久化基础设施错误统计；`audit-digest.mjs` 支持按会话窗口增量统计并识别 `CODEX_INFRA_QUOTA`。
+
+### 部署还原与验证门禁
+
+- `apply-config.mjs` 引入 `restored.json` 状态机（`restored` / `deploying`）：重复还原幂等跳过并保留用户未启用的 `sidecar.json`，二次部署中途失败后再还原仍完整回滚受管文件并保留用户 `sidecar.json`；`claude-managed` 的 `settings.json` 纳入清理摘要冲突检查、支持删除后恢复并对损坏备份抛出统一校验错误。
+- `verify.mjs` 对预设缺失 TOML 顶层 `model` 输出具体来源、文件路径与同步修复提示，并补充数组结构防卫。
+- `run-verify.mjs` 将 `PATH` 与 `PATHEXT` 纳入命令探测缓存，缺失 Go 工具链时标记跳过并输出 `stacks`，修复 `--plan-mode override` 下 `contractSource` 优先级，支持独立反引号计划命令提取与中止/超时退出码收口。
+
+### 回归测试
+
+- 全量测试套件扩展至 11 个测试文件 `122/122` 用例通过（较 `v1.1.0` 新增 54 项回归用例），`verify.ps1` `40/40` 项自检通过。
+
 ## 2026 年 12 月 12 日修订版
 
 本版以 `042b2cb` 为基础，发布包为 `Gempie-20261212-r2.zip`。最低支持版本调整至 Node.js 18.19.0。

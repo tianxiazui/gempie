@@ -31,9 +31,8 @@ import {
   writeUtf8,
 } from './harness-lib.mjs';
 
-const { CONTROL_ROOT, RUNTIME_DIR, LOGS_DIR, TELEMETRY_LOG_PATH } = getHarnessPaths();
+const { CONTROL_ROOT, RUNTIME_DIR, LOGS_DIR } = getHarnessPaths();
 const PROBE_CACHE_PATH = path.join(RUNTIME_DIR, '.probe-cache.json');
-const SLIM_CONFIG_PATH = path.join(RUNTIME_DIR, 'harness-slim.config.toml');
 const PROBE_TTL_MS = 10 * 60 * 1000;
 const USAGE_FIELDS = ['input_tokens', 'uncached_input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens'];
 const TOOL_ITEM_TYPES = new Set(['command_execution', 'mcp_tool_call', 'file_change', 'web_search', 'collab_tool_call', 'SpawnAgent']);
@@ -60,6 +59,11 @@ export function findPathExecutable(cmdName, { noCache = false } = {}) {
 }
 
 export function findRipgrepBinary({ noCache = false, controlRoot } = {}) {
+  if (controlRoot) {
+    const exeName = process.platform === 'win32' ? 'rg.exe' : 'rg';
+    const managed = path.join(path.resolve(controlRoot), 'bin', exeName);
+    if (isExistingFile(managed)) return managed;
+  }
   const pathHit = findPathExecutable('rg', { noCache });
   if (pathHit) return pathHit;
   const root = controlRoot || getHarnessPaths().CONTROL_ROOT;
@@ -72,6 +76,9 @@ export const hasRipgrepInstalled = (opts = {}) => Boolean(findRipgrepBinary(opts
 
 export function buildChildEnvWithManagedBin(baseEnv = process.env, controlRoot = getHarnessPaths().CONTROL_ROOT) {
   const env = { ...baseEnv };
+  if (!Object.keys(env).some((key) => key.toLowerCase() === 'gocache')) {
+    env.GOCACHE = path.join(os.tmpdir(), 'gempie-go-build-cache');
+  }
   const binDir = path.join(path.resolve(controlRoot), 'bin');
   if (!fs.existsSync(binDir)) return env;
   const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || (process.platform === 'win32' ? 'Path' : 'PATH');
@@ -252,9 +259,14 @@ export function loadMagpieAgentPresets(codexHome, catalogSlugs = new Set()) {
   return Array.from(byName.values());
 }
 
+export function normalizeAgentIdentity(agentName) {
+  return String(agentName || '').trim().toLowerCase() || 'default';
+}
+
 export function resolveAgentPreset(agentName, codexHome, allPresets = null, failFn = null) {
   const presets = allPresets || loadMagpieAgentPresets(codexHome, loadCatalogModelSlugs(codexHome));
-  const hit = presets.find((p) => p.name.toLowerCase() === String(agentName || '').trim().toLowerCase());
+  const target = String(agentName || '').trim().toLowerCase();
+  const hit = target ? presets.find((p) => normalizeAgentIdentity(p.name) === target) : null;
   if (!hit && failFn) failFn('UNKNOWN_AGENT_PRESET', `未找到 Magpie 预设子代理: ${agentName}`, { available: presets.map((p) => p.name) }, 2);
   return hit || null;
 }
@@ -345,12 +357,13 @@ export function measureTelemetry(usage, requests, rateDurationMs, wallDurationMs
   };
 }
 
-export function recordWorkerTelemetry(entry, telemetryPath = TELEMETRY_LOG_PATH) {
+export function recordWorkerTelemetry(entry, telemetryPath = '') {
   try {
-    appendJsonLine(telemetryPath, {
+    const targetPath = telemetryPath || getHarnessPaths().TELEMETRY_LOG_PATH;
+    appendJsonLine(targetPath, {
       timestamp: new Date().toISOString(),
       ...entry,
-      telemetry_source: entry.channel === 'http' ? 'magpie-direct' : 'codex-cli',
+      telemetry_source: entry.channel === 'http' ? 'magpie-direct' : entry.channel === 'app-server' ? 'codex-app-server' : 'codex-cli',
     });
   } catch {}
 }
@@ -360,11 +373,25 @@ export function recordWorkerTelemetry(entry, telemetryPath = TELEMETRY_LOG_PATH)
 // ============================================================================
 
 function safeResolveInWorkspace(workDir, relPath) {
-  const root = path.resolve(workDir);
+  const rawRoot = path.resolve(workDir);
+  const root = fs.existsSync(rawRoot) ? fs.realpathSync(rawRoot) : rawRoot;
   const abs = path.resolve(root, String(relPath || ''));
   const rel = path.relative(root, abs);
   if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error(`路径越界: ${relPath}`);
+  }
+  let probe = abs;
+  while (probe && !fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (probe && fs.existsSync(probe)) {
+    const realProbe = fs.realpathSync(probe);
+    const realRel = path.relative(root, realProbe);
+    if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+      throw new Error(`路径越界: ${relPath}`);
+    }
   }
   return { abs, rel: normalizeRelPath(rel) };
 }
@@ -394,7 +421,8 @@ function executeInProcessReadTool(name, args, workDir) {
     if (!isExistingFile(abs)) return JSON.stringify({ error: `文件不存在: ${args?.path}` });
     const lines = readUtf8(abs).split(/\r?\n/);
     const start = Math.max(1, Number(args?.start_line) || 1);
-    const end = Math.min(lines.length, Number(args?.end_line) || Math.min(lines.length, start + 199));
+    const requestedEnd = Number(args?.end_line) || (start + 399);
+    const end = Math.min(lines.length, requestedEnd, start + 399);
     return JSON.stringify({ path: args?.path, total_lines: lines.length, start_line: start, end_line: end, content: lines.slice(start - 1, end).join('\n') });
   }
   if (name === 'search_text') {
@@ -452,6 +480,33 @@ const READONLY_HTTP_TOOLS = [
 
 export const HTTP_WRITE_MAX_FILES = 2;
 export const HTTP_WRITE_MAX_BYTES = 48 * 1024;
+export const HTTP_WRITE_RESPONSE_FORMAT = {
+  type: 'json_schema',
+  name: 'http_structured_edits',
+  strict: true,
+  schema: {
+    type: 'object',
+    properties: {
+      edits: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            path: { type: 'string' },
+            content: { type: 'string' },
+            expected_sha256: { type: ['string', 'null'] },
+          },
+          required: ['path', 'content', 'expected_sha256'],
+          additionalProperties: false,
+        },
+      },
+      noop: { type: 'boolean' },
+      reason: { type: ['string', 'null'] },
+    },
+    required: ['edits', 'noop', 'reason'],
+    additionalProperties: false,
+  },
+};
 
 export function inspectHttpWriteScope(workDir, allowedScope = [], { maxFiles = HTTP_WRITE_MAX_FILES, maxTotalBytes = HTTP_WRITE_MAX_BYTES } = {}) {
   if (!workDir || !Array.isArray(allowedScope) || allowedScope.length === 0) {
@@ -544,7 +599,7 @@ export function applyStructuredEdits(workDir, edits, allowedScope = []) {
     if (stat && !stat.isFile()) throw new Error(`HTTP 补丁目标不是普通文件: ${rel}`);
     const previous = stat ? fs.readFileSync(abs) : null;
     const digest = previous ? crypto.createHash('sha256').update(previous).digest('hex') : '';
-    if (edit.expected_sha256 !== undefined && digest !== edit.expected_sha256) {
+    if (edit.expected_sha256 !== undefined && edit.expected_sha256 !== null && digest !== edit.expected_sha256) {
       throw new Error(`CAS_CONFLICT: ${rel} 已被其他并发写入修改`);
     }
     const temporary = `${abs}.${crypto.randomUUID()}`;
@@ -627,10 +682,11 @@ export async function runDirectHttpWorker({
   enableTools = true,
   allowedScope = [],
   timeoutSec = 900,
-  maxTurns = 8,
+  maxTurns = undefined,
   onRetry = null,
 }) {
   const startedAt = Date.now();
+  const effectiveMaxTurns = Number.isInteger(maxTurns) && maxTurns > 0 ? maxTurns : (sandbox === 'read-only' ? 16 : 8);
   const enforcedEffort = enforceLunaMaxEffort(model, effort);
   const url = `${gatewayUrl.replace(/\/+$/, '')}/v1/responses`;
   const usage = addUsage({});
@@ -654,7 +710,7 @@ export async function runDirectHttpWorker({
     }
   }
   const requestInstructions = [instructions, writable &&
-    '请在一个 JSON 代码块中返回实际修改，格式为 {"edits":[{"path":"相对路径","content":"完整文件内容"}]}。仅修改允许的 Scope。',
+    '请严格按 JSON Schema 返回修改：{"edits":[{"path":"相对路径","content":"完整文件内容","expected_sha256":null}],"noop":false,"reason":null}；若确认 Scope 文件已满足要求无需改动，返回 {"edits":[],"noop":true,"reason":"无需修改的原因"}。仅修改允许的 Scope。',
   ].filter(Boolean).join('\n');
   const finish = (exitCode, summary) => {
     const duration = Date.now() - startedAt;
@@ -666,16 +722,17 @@ export async function runDirectHttpWorker({
     };
   };
 
-  for (let turn = 0; turn < maxTurns; turn++) {
+  for (let turn = 0; turn < effectiveMaxTurns; turn++) {
     const body = {
       model,
       input: convInput,
       reasoning: { effort: enforcedEffort },
-      store: Boolean(enableTools && maxTurns > 1),
+      store: Boolean(enableTools && effectiveMaxTurns > 1),
       stream: false,
       ...(requestInstructions ? { instructions: requestInstructions } : {}),
       ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
       ...(serviceTier ? { service_tier: serviceTier } : {}),
+      ...(writable ? { text: { format: HTTP_WRITE_RESPONSE_FORMAT } } : {}),
       ...(enableTools && sandbox === 'read-only' ? { tools: READONLY_HTTP_TOOLS, tool_choice: 'auto' } : {}),
     };
 
@@ -747,7 +804,7 @@ export async function runDirectHttpWorker({
     }
 
     if (!enableTools || writable) return finish(1, 'HTTP 返回了未启用的工具调用');
-    if (turn + 1 >= maxTurns) return finish(1, 'HTTP 工具调用轮次耗尽');
+    if (turn + 1 >= effectiveMaxTurns) return finish(1, 'HTTP 工具调用轮次耗尽');
     if (!resJson.id || toolCalls.some((call) => !call.call_id)) return finish(1, 'HTTP 工具调用缺少标识');
     previousResponseId = resJson.id;
     const outputs = toolCalls.map((tc) => {
@@ -759,6 +816,9 @@ export async function runDirectHttpWorker({
       writeLog(`[http-tool] ${tc.name} -> ${result.slice(0, 120)}`);
       return { type: 'function_call_output', call_id: tc.call_id, output: result };
     });
+    if (sandbox === 'read-only' && effectiveMaxTurns >= 4 && turn === effectiveMaxTurns - 2) {
+      outputs.push({ role: 'user', content: '提示：剩余最后 1 轮调用，请停止调用工具并立即输出最终结构化结论。' });
+    }
     convInput = outputs;
   }
 
@@ -766,8 +826,13 @@ export async function runDirectHttpWorker({
   if (writable) {
     try {
       const parsed = JSON.parse(extractHttpPatchJson(finalText));
-      if (!Array.isArray(parsed?.edits) || !parsed.edits.length) throw new Error('缺少非空 edits 数组');
-      applyStructuredEdits(workDir, parsed.edits, allowedScope);
+      if (Array.isArray(parsed?.edits) && parsed.edits.length === 0 && parsed?.noop === true && typeof parsed?.reason === 'string' && parsed.reason.trim()) {
+        writeLog(`[http] completed noop=true reason=${parsed.reason.trim().slice(0, 200)}`);
+      } else if (!Array.isArray(parsed?.edits) || !parsed.edits.length) {
+        throw new Error('缺少非空 edits 数组');
+      } else {
+        applyStructuredEdits(workDir, parsed.edits, allowedScope);
+      }
     } catch (error) {
       return finish(2, `HTTP 补丁无效: ${error.message}`);
     }
@@ -787,6 +852,7 @@ export function ensureSlimCodexConfig(codexHome) {
   const srcTable = isExistingFile(cfgPath) ? parseTomlTable(readUtf8(cfgPath)) : null;
   const catalog = srcTable?.getField('model_catalog_json') || 'magpie-desktop-models.json';
   const baseUrl = srcTable?.getField('model_providers', 'magpie', 'base_url') || 'http://127.0.0.1:3425/v1';
+  const slimConfigPath = path.join(getHarnessPaths().RUNTIME_DIR, 'harness-slim.config.toml');
   const slim = [
     `model_catalog_json = ${JSON.stringify(catalog)}`,
     `openai_base_url = "http://127.0.0.1:3425/backend-api/codex"`,
@@ -807,8 +873,8 @@ export function ensureSlimCodexConfig(codexHome) {
     `default_subagent_reasoning_effort = "medium"`,
     '',
   ].join('\n');
-  writeUtf8(SLIM_CONFIG_PATH, slim);
-  return SLIM_CONFIG_PATH;
+  writeUtf8(slimConfigPath, slim);
+  return slimConfigPath;
 }
 
 function getFreePort() {
@@ -823,15 +889,60 @@ function getFreePort() {
 }
 
 const activeAppServers = new Map();
+let exitCleanupRegistered = false;
 
-export async function acquireAppServerEndpoint(codexBin, { cwd = process.cwd(), sandbox = '' } = {}) {
-  const key = `${path.resolve(codexBin)}|${path.resolve(cwd)}|${sandbox || 'default'}`;
+export function collectCodexDisableArgs(codexHome = '') {
+  const args = ['--disable', 'apps', '-c', 'notify=[]', '-c', 'mcp_servers={}'];
+  const cfgPath = path.join(codexHome || path.join(os.homedir(), '.codex'), 'config.toml');
+  if (!isExistingFile(cfgPath)) return args;
+  const mcpNames = new Set();
+  const pluginIds = new Set();
+  for (const rawLine of readUtf8(cfgPath).split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    const mcpMatch = trimmed.match(/^\[mcp_servers\.([A-Za-z0-9_-]+)\]$/);
+    if (mcpMatch) { mcpNames.add(mcpMatch[1]); continue; }
+    const pluginMatch = trimmed.match(/^\[plugins\.([^\]]+)\]$/);
+    if (pluginMatch) {
+      const pid = pluginMatch[1].trim().replace(/^(['"])(.*)\1$/, '$2');
+      if (pid) pluginIds.add(pid);
+    }
+  }
+  for (const name of [...mcpNames].sort()) args.push('-c', `mcp_servers.${name}.enabled=false`);
+  for (const pid of [...pluginIds].sort()) args.push('-c', `plugins.${JSON.stringify(pid)}.enabled=false`);
+  return args;
+}
+
+export function shutdownActiveAppServers() {
+  for (const entry of activeAppServers.values()) {
+    entry.alive = false;
+    const child = entry.child;
+    if (!child || child.exitCode !== null || !child.pid) continue;
+    try {
+      if (process.platform === 'win32') {
+        const res = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 3000 });
+        if (res.status !== 0) try { child.kill(); } catch {}
+      } else {
+        child.kill('SIGTERM');
+      }
+    } catch {
+      try { child.kill(); } catch {}
+    }
+  }
+  activeAppServers.clear();
+}
+
+export async function acquireAppServerEndpoint(codexBin, { cwd = process.cwd(), sandbox = '', codexHome = '' } = {}) {
+  if (!exitCleanupRegistered) {
+    exitCleanupRegistered = true;
+    process.once('exit', () => shutdownActiveAppServers());
+  }
+  const key = `${path.resolve(codexBin)}|${path.resolve(cwd)}|${sandbox || 'default'}|${codexHome ? normalizeDirKey(codexHome) : 'default'}`;
   const cached = activeAppServers.get(key);
   if (cached?.alive) return cached.wsUrl;
   try {
     const port = await getFreePort();
     const wsUrl = `ws://127.0.0.1:${port}`;
-    const serverArgs = ['app-server', ...(sandbox ? ['-c', `sandbox_mode=${JSON.stringify(sandbox)}`] : []), '--listen', wsUrl];
+    const serverArgs = ['app-server', ...collectCodexDisableArgs(codexHome), ...(sandbox ? ['-c', `sandbox_mode=${JSON.stringify(sandbox)}`] : []), '--listen', wsUrl];
     const child = spawn(codexBin, serverArgs, {
       cwd,
       stdio: ['ignore', 'ignore', 'ignore'],
@@ -880,7 +991,7 @@ export function buildCodexArgs({
     args.push('--output-last-message', summaryFile, '-');
     return args;
   }
-  const args = ['exec', '--cd', workDir, '--sandbox', sandbox, '--color', 'never'];
+  const args = ['exec', '--cd', workDir, '--sandbox', sandbox, '--color', 'never', '--disable', 'apps', '-c', 'approval_policy="never"', '-c', 'notify=[]'];
   if (remoteWsUrl) args.push('--remote', remoteWsUrl);
   if (ignoreUserConfig) args.push('--ignore-user-config');
   if (useJson) args.push('--json');
@@ -899,17 +1010,277 @@ export function buildCodexArgs({
   return args;
 }
 
-export async function runCodexStreaming(codexBin, args, {
-  cwd, input, runLogFile, quiet = false, sandbox = 'workspace-write',
+const APP_SERVER_TOOL_ITEM_TYPES = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'collabAgentToolCall', 'dynamicToolCall']);
+
+function mergeIntervalsMs(intervals) {
+  if (!intervals.length) return 0;
+  const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let [curStart, curEnd] = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i];
+    if (s <= curEnd) curEnd = Math.max(curEnd, e);
+    else { total += curEnd - curStart; [curStart, curEnd] = [s, e]; }
+  }
+  return total + (curEnd - curStart);
+}
+
+export function isQuotaOrRateLimitError(errorInfo, message) {
+  const infoText = String(errorInfo ?? '').trim().toLowerCase();
+  return infoText === '429'
+    || /usage.?limit|rate.?limit|quota|insufficient.?quota/.test(infoText)
+    || /out of credits|usageLimitExceeded|rate[_\s-]?limit|too many requests|\b429\b/i.test(String(message || ''));
+}
+
+export async function runAppServerWorker(wsUrl, {
+  cwd, input, instructions = '', model = '', effort = '', subagentEffort = '',
+  enableSubagentLimits = false, serviceTier = '', sandbox = 'workspace-write',
+  ephemeral = true, summaryFile = '', runLogFile, quiet = false,
   timeoutSec = 900, stallTimeoutSec = 120, ttftTimeoutSec = 60,
+  nowFn = Date.now, WebSocketImpl = globalThis.WebSocket, onRateLimit = null,
+} = {}) {
+  if (typeof WebSocketImpl !== 'function') {
+    throw Object.assign(new Error('当前 Node 运行时不支持 WebSocket，无法直连 app-server'), { code: 'WEBSOCKET_UNAVAILABLE' });
+  }
+  const startedAt = nowFn();
+  const enforcedEffort = enforceLunaMaxEffort(model, effort);
+  ensureDir(path.dirname(runLogFile));
+  const logStream = fs.createWriteStream(runLogFile, { flags: 'a', encoding: 'utf8' });
+  const writeLog = (line) => {
+    logStream.write(`${line}\n`);
+    if (!quiet) process.stderr.write(`${line}\n`);
+  };
+
+  let ws = null;
+  let seq = 1;
+  const pending = new Map();
+  let lastEventAt = startedAt;
+  let firstTokenSeen = false;
+  let settled = false;
+  let timedOut = false;
+  let stalled = false;
+  let threadId = '';
+  let lastMsg = '';
+  let requests = 0;
+  let toolCalls = 0;
+  const toolStarts = new Map();
+  const toolIntervals = [];
+  let latestUsage = addUsage({});
+
+  return new Promise((resolve) => {
+    const closeWs = () => {
+      try { ws?.close(); } catch {}
+    };
+
+    const finish = (code, overrideSummary = '') => {
+      if (settled) return;
+      settled = true;
+      clearInterval(watchdog);
+      for (const p of pending.values()) p.reject(new Error('APP_SERVER_SESSION_CLOSED'));
+      pending.clear();
+      closeWs();
+      logStream.end();
+      const dur = nowFn() - startedAt;
+      const toolDurationMs = mergeIntervalsMs(toolIntervals);
+      const llmDurationMs = toolDurationMs > 0 && toolDurationMs < dur ? Math.max(1, dur - toolDurationMs) : dur;
+      const exitCode = timedOut ? 124 : stalled ? 126 : (code ?? 1);
+      resolve({
+        exit_code: exitCode,
+        channel: 'app-server',
+        timed_out: timedOut,
+        stalled,
+        session_id: threadId,
+        summary: overrideSummary || lastMsg,
+        duration_ms: dur,
+        tool_calls: toolCalls,
+        effort: enforcedEffort,
+        telemetry: measureTelemetry(latestUsage, Math.max(requests, 1), llmDurationMs, dur),
+      });
+    };
+
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      if (timeoutSec > 0 && now - startedAt > timeoutSec * 1000) { timedOut = true; return finish(124, 'APP_SERVER_TIMEOUT'); }
+      const silenceLimit = (firstTokenSeen ? stallTimeoutSec : ttftTimeoutSec) * 1000;
+      if (silenceLimit > 0 && now - lastEventAt > silenceLimit) { stalled = true; return finish(126, 'APP_SERVER_STALLED'); }
+    }, 1000);
+    watchdog.unref?.();
+
+    const rpc = (method, params) => new Promise((res, rej) => {
+      if (settled) return rej(new Error('APP_SERVER_SESSION_CLOSED'));
+      const id = seq++;
+      pending.set(id, { resolve: res, reject: rej });
+      try {
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      } catch (err) {
+        pending.delete(id);
+        rej(err);
+      }
+    });
+
+    const handleNotification = (msg) => {
+      const method = msg.method || '';
+      const params = msg.params || {};
+      const evThreadId = params.threadId || params.thread?.id || '';
+      if (threadId && evThreadId && evThreadId !== threadId) return;
+
+      lastEventAt = nowFn();
+      if (!/delta$/i.test(method)) writeLog(JSON.stringify(msg));
+
+      if (method === 'turn/started') {
+        requests++;
+      } else if (method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta') {
+        firstTokenSeen = true;
+      } else if (method === 'item/started' && APP_SERVER_TOOL_ITEM_TYPES.has(params.item?.type)) {
+        toolStarts.set(params.item.id ?? params.item.type, lastEventAt);
+      } else if (method === 'item/completed' && params.item) {
+        firstTokenSeen = true;
+        if (APP_SERVER_TOOL_ITEM_TYPES.has(params.item.type)) {
+          toolCalls++;
+          const key = params.item.id ?? params.item.type;
+          const toolStart = toolStarts.get(key);
+          if (toolStart !== undefined) {
+            if (lastEventAt > toolStart) toolIntervals.push([toolStart, lastEventAt]);
+            toolStarts.delete(key);
+          }
+        }
+        if (params.item.type === 'agentMessage' && typeof params.item.text === 'string') {
+          lastMsg = params.item.text;
+        }
+      } else if (method === 'thread/tokenUsage/updated' && params.tokenUsage?.total) {
+        const t = params.tokenUsage.total;
+        latestUsage = addUsage({}, {
+          input_tokens: t.inputTokens ?? 0,
+          cached_input_tokens: t.cachedInputTokens ?? 0,
+          cache_write_input_tokens: t.cacheWriteInputTokens ?? 0,
+          output_tokens: t.outputTokens ?? 0,
+          reasoning_output_tokens: t.reasoningOutputTokens ?? 0,
+        });
+      } else if (method === 'turn/completed') {
+        const turn = params.turn || {};
+        if (!lastMsg && Array.isArray(turn.items)) {
+          for (const item of turn.items) {
+            if (item?.type === 'agentMessage' && typeof item.text === 'string' && item.text) lastMsg = item.text;
+          }
+        }
+        if (turn.status === 'completed') {
+          if (summaryFile) writeUtf8(summaryFile, lastMsg);
+          return finish(0);
+        }
+        const errInfo = turn.error?.codexErrorInfo || turn.error?.code || '';
+        const errMsg = turn.error?.message || `app-server turn 状态异常: ${turn.status || 'unknown'}`;
+        if (isQuotaOrRateLimitError(errInfo, errMsg)) {
+          onRateLimit?.();
+          writeLog(`[app-server] [CODEX_INFRA_QUOTA] turn failed: ${errMsg}`);
+          return finish(75, `[CODEX_INFRA_QUOTA] ${errMsg}`);
+        }
+        writeLog(`[app-server] turn failed: ${errMsg}`);
+        return finish(1, errMsg);
+      }
+    };
+
+    try {
+      ws = new WebSocketImpl(wsUrl);
+    } catch (err) {
+      return finish(1, `WebSocket 创建失败: ${err?.message || err}`);
+    }
+
+    ws.addEventListener('message', (ev) => {
+      if (settled) return;
+      let msg;
+      try { msg = JSON.parse(String(ev.data)); } catch { return; }
+      lastEventAt = nowFn();
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) {
+          p.reject(Object.assign(new Error(msg.error.message || JSON.stringify(msg.error)), {
+            code: msg.error.code, data: msg.error.data,
+          }));
+        } else p.resolve(msg.result);
+        return;
+      }
+      if (msg.method) handleNotification(msg);
+    });
+
+    ws.addEventListener('error', (err) => {
+      if (!settled) {
+        const msg = err?.message || 'WebSocket 连接错误';
+        writeLog(`[app-server] ws error: ${msg}`);
+        finish(1, msg);
+      }
+    });
+
+    ws.addEventListener('close', () => {
+      if (!settled) finish(1, 'WebSocket 连接意外关闭');
+    });
+
+    ws.addEventListener('open', async () => {
+      try {
+        await rpc('initialize', {
+          clientInfo: { name: 'gempie', version: '1.0.0' },
+          capabilities: { experimentalApi: true },
+        });
+        ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }));
+        const threadConfig = {
+          notify: [],
+          ...(subagentEffort ? { 'agents.default_subagent_reasoning_effort': subagentEffort } : {}),
+          ...(enableSubagentLimits ? { 'agents.max_depth': 1, 'agents.max_threads': 32 } : {}),
+        };
+        const threadRes = await rpc('thread/start', {
+          cwd: path.resolve(cwd),
+          sandbox,
+          approvalPolicy: 'never',
+          ephemeral: Boolean(ephemeral),
+          ...(model ? { model } : {}),
+          ...(instructions ? { developerInstructions: instructions } : {}),
+          ...(serviceTier ? { serviceTier } : {}),
+          config: threadConfig,
+        });
+        threadId = threadRes?.thread?.id || threadRes?.threadId || '';
+        if (!threadId) return finish(1, 'app-server thread/start 未返回 threadId');
+        await rpc('turn/start', {
+          threadId,
+          input: [{ type: 'text', text: String(input ?? '') }],
+          ...(enforcedEffort ? { effort: enforcedEffort } : {}),
+          ...(serviceTier ? { serviceTier } : {}),
+        });
+      } catch (err) {
+        if (!settled) {
+          const msg = err?.message || String(err);
+          const errInfo = err?.data?.codexErrorInfo || err?.data?.code || err?.code || '';
+          const errDetail = [err?.message, err?.data?.message, err?.data ? JSON.stringify(err.data) : '']
+            .filter(Boolean).join(' ');
+          if (isQuotaOrRateLimitError(errInfo, errDetail)) {
+            onRateLimit?.();
+            writeLog(`[app-server] [CODEX_INFRA_QUOTA] rpc error: ${msg}`);
+            return finish(75, `[CODEX_INFRA_QUOTA] ${msg}`);
+          }
+          writeLog(`[app-server] rpc error: ${msg}`);
+          finish(1, msg);
+        }
+      }
+    });
+  });
+}
+
+export async function runCodexStreaming(codexBin, args, {
+  cwd, input, runLogFile, quiet = false, sandbox = 'workspace-write', channel = 'exec',
+  timeoutSec = 900, stallTimeoutSec = 120, ttftTimeoutSec = 60, nowFn = Date.now, spawnFn = spawn,
 }) {
-  const startedAt = Date.now();
+  const startedAt = nowFn();
   ensureDir(path.dirname(runLogFile));
   const logStream = fs.createWriteStream(runLogFile, { flags: 'a', encoding: 'utf8' });
   const spec = buildWinCmdSpawn(codexBin, args);
   return new Promise((resolve) => {
-    const child = spawn(spec.cmd, spec.args, { cwd, env: buildChildEnvWithManagedBin(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: spec.isWinCmd });
-    let lastEventAt = Date.now();
+    const child = spawnFn(spec.cmd, spec.args, {
+      cwd,
+      env: buildChildEnvWithManagedBin(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      windowsVerbatimArguments: spec.isWinCmd,
+    });
+    let lastEventAt = startedAt;
     let firstTokenSeen = false;
     let settled = false;
     let timedOut = false;
@@ -919,23 +1290,27 @@ export async function runCodexStreaming(codexBin, args, {
     const usage = addUsage({});
     let requests = 0;
     let toolCalls = 0;
+    const toolStarts = new Map();
+    const toolIntervals = [];
 
     const finish = (code) => {
       if (settled) return;
       settled = true;
       clearInterval(watchdog);
       logStream.end();
-      const dur = Date.now() - startedAt;
+      const dur = nowFn() - startedAt;
+      const toolDurationMs = mergeIntervalsMs(toolIntervals);
+      const llmDurationMs = toolDurationMs > 0 && toolDurationMs < dur ? Math.max(1, dur - toolDurationMs) : dur;
       resolve({
         exit_code: timedOut ? 124 : stalled ? 126 : (code ?? 1),
-        channel: 'exec',
+        channel,
         timed_out: timedOut,
         stalled,
         session_id: sessionId,
         summary: lastMsg,
         duration_ms: dur,
         tool_calls: toolCalls,
-        telemetry: measureTelemetry(usage, requests, dur, dur),
+        telemetry: measureTelemetry(usage, requests, llmDurationMs, dur),
       });
     };
 
@@ -957,7 +1332,7 @@ export async function runCodexStreaming(codexBin, args, {
     const decoder = new StringDecoder('utf8');
     let buf = '';
     const onLine = (line) => {
-      lastEventAt = Date.now();
+      lastEventAt = nowFn();
       logStream.write(`${line}\n`);
       if (!quiet) process.stderr.write(`${line}\n`);
       const t = line.trimStart();
@@ -967,9 +1342,20 @@ export async function runCodexStreaming(codexBin, args, {
         if (ev.type === 'thread.started' && ev.thread_id) sessionId = ev.thread_id;
         if (ev.type === 'turn.started') requests++;
         if (ev.type === 'turn.completed' && ev.usage) { firstTokenSeen = true; addUsage(usage, ev.usage); }
+        if (ev.type === 'item.started' && TOOL_ITEM_TYPES.has(ev.item?.type)) {
+          toolStarts.set(ev.item.id ?? ev.item.type, lastEventAt);
+        }
         if (ev.type === 'item.completed' && ev.item) {
           firstTokenSeen = true;
-          if (TOOL_ITEM_TYPES.has(ev.item.type)) toolCalls++;
+          if (TOOL_ITEM_TYPES.has(ev.item.type)) {
+            toolCalls++;
+            const key = ev.item.id ?? ev.item.type;
+            const toolStart = toolStarts.get(key);
+            if (toolStart !== undefined) {
+              if (lastEventAt > toolStart) toolIntervals.push([toolStart, lastEventAt]);
+              toolStarts.delete(key);
+            }
+          }
           if (ev.item.type === 'agent_message' && ev.item.text) lastMsg = ev.item.text;
         }
       } catch {}
@@ -986,7 +1372,7 @@ export async function runCodexStreaming(codexBin, args, {
     child.on('close', (code) => {
       const tail = buf + decoder.end();
       if (tail.trim()) onLine(tail);
-      finish(code ?? 0);
+      finish(code);
     });
     child.stdin.on('error', () => {});
     child.stdin.end(input);

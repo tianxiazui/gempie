@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
@@ -89,6 +90,61 @@ export function readJsonSafe(filePath, fallback = null) {
 
 export function writeJson(filePath, data) {
   writeUtf8(filePath, JSON.stringify(data, null, 2) + '\n');
+}
+
+export function resolveKernelLockEndpoint(lockKey, platform = process.platform) {
+  const hash = sha256Bytes(Buffer.from(normalizeDirKey(String(lockKey || '')), 'utf8')).slice(0, 32);
+  if (platform === 'win32') return `\\\\.\\pipe\\gempie-lock-${hash}`;
+  const error = new Error(`当前平台 (${platform}) 不支持无文件端点内核锁`);
+  error.code = 'UNSUPPORTED_LOCK_PLATFORM';
+  throw error;
+}
+
+export async function acquireKernelLock(lockKey) {
+  const endpoint = resolveKernelLockEndpoint(lockKey);
+  const server = net.createServer();
+  return new Promise((resolve, reject) => {
+    server.once('error', (err) => {
+      server.close();
+      if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+        return resolve({ acquired: false, endpoint });
+      }
+      reject(err);
+    });
+    server.once('listening', () => {
+      server.unref();
+      resolve({
+        acquired: true,
+        endpoint,
+        ownsLock: () => server.listening,
+        release: () => new Promise((done) => {
+          if (!server.listening) return done();
+          server.close(() => done());
+        }),
+      });
+    });
+    server.listen({ path: endpoint, exclusive: true });
+  });
+}
+
+export async function withKernelLock(lockKey, fn, { timeoutMs = 5000, pollMs = 20 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    const lock = await acquireKernelLock(lockKey);
+    if (lock.acquired) {
+      try {
+        return await fn();
+      } finally {
+        await lock.release();
+      }
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
+  } while (Date.now() < deadline);
+  const error = new Error(`Timed out acquiring lock: ${lockKey}`);
+  error.code = 'LOCK_TIMEOUT';
+  throw error;
 }
 
 export function appendJsonLine(filePath, obj) {
@@ -542,7 +598,21 @@ export function normalizeScopeToken(raw) {
   return normalizeRelPath(String(raw || '').trim()).replace(/\/\*+$/, '').replace(/\/+$/, '');
 }
 
-export function extractScopeEntries(specText) {
+export function normalizeWorkspaceScopeEntry(raw, workspaceDir = '') {
+  const entry = String(raw || '').trim();
+  if (!entry) return '';
+  if (!workspaceDir) return normalizeScopeToken(entry);
+  const resolvedEntry = path.isAbsolute(entry) ? entry : path.resolve(workspaceDir, entry);
+  let relative = path.relative(workspaceDir, resolvedEntry);
+  if (process.platform === 'win32' && relative.startsWith(`..${path.sep}`)) {
+    const parent = resolveDisplayDir(path.dirname(resolvedEntry));
+    relative = path.relative(resolveDisplayDir(workspaceDir), path.join(parent, path.basename(resolvedEntry)));
+  }
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return '';
+  return normalizeScopeToken(relative || '.');
+}
+
+export function extractScopeEntries(specText, workspaceDir = '') {
   const lines = String(specText || '').split(/\r?\n/);
   const entries = [];
   let inScope = false;
@@ -552,17 +622,88 @@ export function extractScopeEntries(specText) {
     if (!inScope) continue;
     const codeMatch = line.match(/^\s*[-*]\s+`([^`]+)`/);
     if (codeMatch?.[1]) {
-      const candidate = normalizeScopeToken(codeMatch[1]);
+      const candidate = normalizeWorkspaceScopeEntry(codeMatch[1], workspaceDir);
       if (candidate && !/^待(?:补充|只读探查|确定|填写)/.test(candidate)) entries.push(candidate);
       continue;
     }
-    const plainMatch = line.match(/^\s*[-*]\s+([A-Za-z0-9_./\\*-]+)(?:\s|$)/);
+    const plainMatch = line.match(/^\s*[-*]\s+((?:[A-Za-z]:)?[A-Za-z0-9_./\\*-]+)(?:\s|$)/);
     if (plainMatch?.[1]) {
-      const candidate = normalizeScopeToken(plainMatch[1]);
-      if (candidate && (candidate.includes('/') || candidate.includes('.'))) entries.push(candidate);
+      const candidate = normalizeWorkspaceScopeEntry(plainMatch[1], workspaceDir);
+      if (candidate && (candidate.includes('/') || candidate.includes('.') || path.isAbsolute(plainMatch[1]))) entries.push(candidate);
     }
   }
-  return Array.from(new Set(entries));
+  if (process.platform !== 'win32') return [...new Set(entries)];
+  const unique = new Map();
+  for (const entry of entries) {
+    const key = entry.toLowerCase();
+    if (!unique.has(key)) unique.set(key, entry);
+  }
+  return [...unique.values()];
+}
+
+const JUDGE_SCORE_PATTERNS = [
+  /(?:需求贴合与\s*Scope\s*纯净度|Correctness\s*&\s*Scope\s*Purity)[^\r\n]{0,120}?(\d+)\s*\/\s*5/gi,
+  /(?:边界与异常完备性|Anti-Defensiveness\s*&\s*Edge\s*Cases)[^\r\n]{0,120}?(\d+)\s*\/\s*5/gi,
+  /(?:架构契约一致性|Architecture\s*&\s*Contract\s*Consistency)[^\r\n]{0,120}?(\d+)\s*\/\s*5/gi,
+  /(?:可运行证据完整度(?:与视觉\/UX表现)?|Verification\s*&\s*Visual\/UX\s*Polish)[^\r\n]{0,120}?(\d+)\s*\/\s*5/gi,
+];
+
+export function isStrictlyCompleteJudgeVerdict(text) {
+  const src = String(text || '');
+  const parsed = parseJudgeEvidenceText(src);
+  if (parsed.decisions.length !== 1) return false;
+  return JUDGE_SCORE_PATTERNS.every((pattern) => {
+    const matches = Array.from(src.matchAll(pattern), (m) => Number.parseInt(m[1], 10));
+    return matches.length === 1 && Number.isInteger(matches[0]) && matches[0] >= 1 && matches[0] <= 5;
+  });
+}
+
+export function summarizeJudgeVerdicts(rawTexts) {
+  const items = Array.isArray(rawTexts) ? rawTexts : [];
+  if (!items.length || !items.every(isStrictlyCompleteJudgeVerdict)) {
+    return { valid: false, passed: false, decision: null };
+  }
+  const effectiveDecisions = items.map((t) => {
+    const p = parseJudgeEvidenceText(t);
+    if (p.validCore) return 'PASS';
+    return p.decision && p.decision !== 'PASS' ? p.decision : 'IMPL_FIX';
+  });
+  const passed = effectiveDecisions.every((d) => d === 'PASS');
+  const decision = passed ? 'PASS' : (effectiveDecisions.find((d) => d !== 'PASS') || 'IMPL_FIX');
+  return { valid: true, passed, decision };
+}
+
+export function splitJudgeReviewerSections(text) {
+  const body = String(text || '')
+    .replace(/^Workspace-SHA256:\s*[a-f0-9]+\r?\n?/i, '')
+    .trim();
+  if (!body) return { hasTags: false, valid: false, allNodesPass: false, decision: null, sections: [] };
+  if (!/\[裁判角色:/.test(body)) {
+    const summary = summarizeJudgeVerdicts([body]);
+    return { hasTags: false, valid: summary.valid, allNodesPass: summary.passed, decision: summary.decision, sections: [] };
+  }
+  const trailingMatch = body.match(/\r?\n独立裁判结论:\s*(PASS|IMPL_FIX|ARCH_MISMATCH|EVIDENCE_ONLY)\s*$/i);
+  const cleaned = trailingMatch ? body.slice(0, trailingMatch.index).trim() : body;
+  const re = /(?:^|\r?\n)\[裁判角色:\s*([a-z0-9-]+)(?:\s*\|\s*规格:\s*([^\]]*))?\]\r?\n([\s\S]*?)\r?\n\[\/裁判节点\]/gi;
+  const sections = [];
+  let lastEnd = 0;
+  for (const m of cleaned.matchAll(re)) {
+    if (cleaned.slice(lastEnd, m.index).trim()) return { hasTags: true, valid: false, allNodesPass: false, decision: null, sections: [] };
+    sections.push({ agent: m[1], spec: (m[2] || '').trim(), body: m[3].trim() });
+    lastEnd = m.index + m[0].length;
+  }
+  if (!sections.length || cleaned.slice(lastEnd).trim()) return { hasTags: true, valid: false, allNodesPass: false, decision: null, sections: [] };
+  const summary = summarizeJudgeVerdicts(sections.map((s) => s.body));
+  if (!summary.valid) return { hasTags: true, valid: false, allNodesPass: false, decision: null, sections: [] };
+  if (trailingMatch && trailingMatch[1].toUpperCase() !== summary.decision) {
+    return { hasTags: true, valid: false, allNodesPass: false, decision: null, sections: [] };
+  }
+  return { hasTags: true, valid: true, allNodesPass: summary.passed, decision: summary.decision, sections };
+}
+
+export function isCompleteJudgeReport(text) {
+  const cleaned = String(text || '').replace(/裁判进行中/g, '').trim();
+  return splitJudgeReviewerSections(cleaned).valid;
 }
 
 export function parseJudgeEvidenceText(text) {
@@ -659,6 +800,7 @@ export function buildWinCmdSpawn(bin, args) {
 }
 
 const IGNORED_DIRS = new Set([
+  '.gocache', '.gomodcache',
   '.git', 'node_modules', 'dist', 'build', 'out', '.next', '.nuxt', 'target',
   '__pycache__', '.venv', 'venv', '.turbo', 'coverage', '.cache', '.idea',
   '.vscode', '.runtime', 'test-results', '.dsh-runtime', '.playwright', '.pytest_cache',
@@ -730,6 +872,11 @@ function mayContainScopedFiles(relPath, scope) {
   });
 }
 
+export function isSensitiveReviewPath(relPath) {
+  return /(?:^|\/)\.env(?:\..*)?$/i.test(relPath) ||
+    /(?:^|\/)(?:id_rsa|id_ed25519|credentials?\.json|secrets?\.(?:ya?ml|json|toml)|.*\.(?:pem|key|p12|pfx))$/i.test(relPath);
+}
+
 export function captureSnapshot(rootDir, { ignorePaths = [], workspaceDefaultIgnores = [], scope = [], previousFiles, previousCapturedAt, retainReviewText = false } = {}) {
   const startedAt = Date.now();
   const previousCaptureMs = Date.parse(previousCapturedAt);
@@ -776,7 +923,8 @@ export function captureSnapshot(rootDir, { ignorePaths = [], workspaceDefaultIgn
             Date.now() - stat.mtimeMs > 1000 && stat.ctimeMs < previousCaptureMs;
           meta.sha256 = canReuse ? prev.sha256 : sha256File(absPath);
         }
-        if (retainReviewText && inScope && stat.size <= 512 * 1024 && reviewBytes + stat.size <= 8 * 1024 * 1024) {
+        const reviewCap = inScope ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
+        if (retainReviewText && !isSensitiveReviewPath(relPath) && stat.size <= 512 * 1024 && reviewBytes + stat.size <= reviewCap) {
           const bytes = fs.readFileSync(absPath);
           const text = bytes.toString('utf8');
           if (!text.includes('\0') && Buffer.from(text).equals(bytes)) { meta.review_text = text; reviewBytes += bytes.length; }
@@ -922,19 +1070,72 @@ export function inspectFreshness(filePath, attemptStartedAt) {
   catch { return { fresh: false, mtime_ms: null, required_at: attemptStartedAt || null }; }
 }
 
+export function formatVerifyLogDigest(text, { maxChars = INSPECT_MAX_TAIL_CHARS, tailLinesPerStep = 10 } = {}) {
+  const str = String(text ?? '');
+  if (str.length <= maxChars) return str;
+  if (!str.trim()) return '';
+  const firstStep = str.search(/^--- \[/m);
+  if (firstStep < 0) return str.slice(-maxChars);
+
+  const preamble = str.slice(0, firstStep).split(/\r?\n/).filter((line) => line.trim()).slice(0, 6);
+  const exitCode = /^(?:ExitCode|EXIT_CODE)[ \t]*[:=][ \t]*-?\d+[ \t]*$/i;
+  const summary = /^\s*(?:(?:#|ℹ)\s*(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|not ok\b|✖|\[FAIL\]|ARCH_CONTRACTS_OK\b|=== 验证汇总|\[PASS\]\s+Node|built in\b|Skipped:\s*)|"status"\s*:/i;
+  const steps = str.slice(firstStep).split(/(?=^--- \[)/m).map((section) => {
+    const [header, ...lines] = section.split(/\r?\n/);
+    let bodyCount = 0;
+    const rows = lines.filter((line) => line.trim()).map((line) => {
+      if (exitCode.test(line)) return { line, keep: true };
+      return { line, keep: summary.test(line), index: bodyCount++ };
+    });
+    return { header, rows, bodyCount };
+  });
+
+  for (const limit of [tailLinesPerStep, 4, 2, 0]) {
+    const output = [...preamble];
+    for (const { header, rows, bodyCount } of steps) {
+      output.push(header);
+      let omitted = 0;
+      let position;
+      for (const row of rows) {
+        if (row.keep || row.index >= bodyCount - limit) {
+          output.push(row.line);
+        } else {
+          position ??= output.length;
+          omitted++;
+        }
+      }
+      if (omitted) output.splice(position, 0, `  ... (省略 ${omitted} 行输出)`);
+    }
+    const digest = output.join('\n');
+    if (digest.length <= maxChars || limit === 0) return digest;
+  }
+}
+
 function inspectEvidence(filePath, attemptStartedAt, judge = false) {
   let buf = null;
   if (filePath) { try { buf = fs.readFileSync(filePath); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
   const freshness = inspectFreshness(filePath, attemptStartedAt);
   if (!buf) return judge
     ? { exists: false, valid: false, size: 0, decision: null, decisions: [], scores: [], freshness, _meta: { exists: false, size: 0, tail: '', sha256: null } }
-    : { exists: false, valid: false, size: 0, exit_codes: [], failed_exit_codes: [], last_exit_code: null, freshness, _meta: { exists: false, size: 0, tail: '', sha256: null } };
+    : { exists: false, valid: false, size: 0, exit_codes: [], failed_exit_codes: [], last_exit_code: null, freshness, _meta: { exists: false, size: 0, tail: '', digest: '', sha256: null } };
   const decoded = judge ? { ok: true, text: buf.toString('utf8') } : decodeVerifyLogBuffer(buf);
   const text = decoded.ok ? decoded.text : buf.toString('utf8');
-  const meta = { exists: true, size: Buffer.byteLength(text), tail: text.length > INSPECT_MAX_TAIL_CHARS ? text.slice(-INSPECT_MAX_TAIL_CHARS) : text, sha256: sha256Bytes(buf), revision: readEvidenceRevision(text) };
+  const tail = judge ? text.slice(-INSPECT_MAX_TAIL_CHARS) : formatVerifyLogDigest(text);
+  const meta = { exists: true, size: Buffer.byteLength(text), tail, sha256: sha256Bytes(buf), revision: readEvidenceRevision(text) };
+  if (!judge) meta.digest = tail;
   if (judge) {
     const parsed = parseJudgeEvidenceText(text);
-    return { exists: true, valid: parsed.validCore && freshness.fresh, size: meta.size, decision: parsed.decision, decisions: parsed.decisions, scores: parsed.scores, freshness, _meta: meta };
+    const sec = splitJudgeReviewerSections(text);
+    return {
+      exists: true,
+      valid: sec.valid && sec.allNodesPass && freshness.fresh,
+      size: meta.size,
+      decision: sec.valid ? sec.decision : parsed.decision,
+      decisions: parsed.decisions,
+      scores: parsed.scores,
+      freshness,
+      _meta: meta,
+    };
   }
   if (!decoded.ok) return { exists: true, valid: false, size: meta.size, exit_codes: [], failed_exit_codes: [], last_exit_code: null, decode_error: decoded.reason, freshness, _meta: meta };
   const steps = text.split(/^--- \[/m).slice(1).map((section) => {
@@ -949,7 +1150,18 @@ function inspectEvidence(filePath, attemptStartedAt, judge = false) {
 
 export function collectAcceptanceGate(task, { includeGit = true, runtimeDir } = {}) {
   const planContent = task.plan_path && fs.existsSync(task.plan_path) ? readUtf8(task.plan_path) : '';
-  const effectiveScope = Array.isArray(task.scope) && task.scope.length ? task.scope : extractScopeEntries(planContent);
+  const rawScope = Array.isArray(task.scope) && task.scope.length
+    ? task.scope.map((s) => normalizeWorkspaceScopeEntry(s, task.workspace)).filter(Boolean)
+    : extractScopeEntries(planContent, task.workspace);
+  const scopeSeen = new Set();
+  const effectiveScope = [];
+  for (const entry of rawScope) {
+    const key = process.platform === 'win32' ? entry.toLowerCase() : entry;
+    if (!scopeSeen.has(key)) {
+      scopeSeen.add(key);
+      effectiveScope.push(entry);
+    }
+  }
   const baseline = readJsonSafe(task.baseline_path, null);
   const current = task.workspace && fs.existsSync(task.workspace)
     ? captureSnapshot(task.workspace, { ignorePaths: task.ignore_paths, workspaceDefaultIgnores: task.workspace_default_ignores || [], scope: effectiveScope, previousFiles: baseline?.files, previousCapturedAt: baseline?.captured_at })

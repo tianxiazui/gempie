@@ -56,7 +56,8 @@ function parseCliArgs(argv) {
 }
 
 function resolveCommand(cmdName) {
-  if (!commandCache.has(cmdName)) {
+  const cacheKey = `${cmdName}\0${process.platform}\0${process.env.PATH || ''}\0${process.env.PATHEXT || ''}`;
+  if (!commandCache.has(cacheKey)) {
     const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
     const exts = process.platform === 'win32' ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';') : [''];
     let hit = null;
@@ -67,9 +68,9 @@ function resolveCommand(cmdName) {
         }
       }
     }
-    commandCache.set(cmdName, hit);
+    commandCache.set(cacheKey, hit);
   }
-  return commandCache.get(cmdName);
+  return commandCache.get(cacheKey);
 }
 
 function resolvePackageRunner(pkg, targetDir = '') {
@@ -230,7 +231,18 @@ function detectManifestStacks(targetDir) {
     if (pChecks.length) stacks.push({ name: 'Python', parallelChecks: pChecks, serialSteps: [], skippedSteps: [] });
   }
   if (fs.existsSync(path.join(targetDir, 'go.mod'))) {
-    stacks.push({ name: 'Go', parallelChecks: [{ stage: 'Typecheck', cmd: 'go', args: ['vet', './...'] }, { stage: 'Test', cmd: 'go', args: ['test', './...'] }], serialSteps: [{ stage: 'Build', cmd: 'go', args: ['build', './...'], goBuildTempOut: true }], skippedSteps: [] });
+    const goBin = resolveCommand('go');
+    const parallelChecks = [
+      { stage: 'Typecheck', cmd: goBin || 'go', args: ['vet', './...'] },
+      { stage: 'Test', cmd: goBin || 'go', args: ['test', './...'] },
+    ];
+    const serialSteps = [{ stage: 'Build', cmd: goBin || 'go', args: ['build', './...'], goBuildTempOut: true }];
+    if (goBin) {
+      stacks.push({ name: 'Go', parallelChecks, serialSteps, skippedSteps: [] });
+    } else {
+      const skippedSteps = [...parallelChecks, ...serialSteps].map((step) => ({ ...step, skipped: true, skip_reason: '未检测到 go 工具链' }));
+      stacks.push({ name: 'Go', parallelChecks: [], serialSteps: [], skippedSteps });
+    }
   }
   if (fs.existsSync(path.join(targetDir, 'Cargo.toml'))) {
     stacks.push({ name: 'Rust', parallelChecks: [{ stage: 'Typecheck', cmd: 'cargo', args: ['check'] }, { stage: 'Test', cmd: 'cargo', args: ['test'] }], serialSteps: [], skippedSteps: [] });
@@ -283,7 +295,7 @@ function planCommands(targetDir, planPath) {
     if (/^##\s+(?:验证|Verify|验收命令|Verification)/i.test(line)) { inVerify = true; continue; }
     if (inVerify && /^##\s+/.test(line)) break;
     if (!inVerify) continue;
-    const m = line.match(/^\s*[-*]\s+`([^`]+)`/);
+    const m = line.match(/^\s*(?:[-*]\s+)?`([^`]+)`/);
     if (!m?.[1]) continue;
     const raw = m[1].trim();
     if (!raw || /[\n\r]/.test(raw)) continue;
@@ -349,7 +361,7 @@ export function detectVerifyPlan(targetDir, forceSerial = false, { changedFiles,
     skippedSteps.push(...s.skippedSteps.map((st) => tagStage(st, s)));
   }
   let planMergedCount = 0;
-  let contractSource = configured ? 'config(.gempie-verify.json)' : forcePlan ? 'plan-override' : stacks.some((s) => s.name === 'Plan') ? 'plan-fallback' : stacks.length ? `auto(${stacks.map(contractStackLabel).join('+')})` : 'auto(PowerShell)';
+  let contractSource = forcePlan ? 'plan-override' : configured ? 'config(.gempie-verify.json)' : stacks.some((s) => s.name === 'Plan') ? 'plan-fallback' : stacks.length ? `auto(${stacks.map(contractStackLabel).join('+')})` : 'auto(PowerShell)';
   const mergeable = stacks.filter((s) => s.name !== 'Plan');
   if (!configured && !forcePlan && planMode === 'merge' && planSteps.length && mergeable.length) {
     const existing = new Set(mergeable.flatMap((s) => [...s.parallelChecks, ...s.serialSteps]).map((st) => formatStepCmd(st)));
@@ -358,9 +370,13 @@ export function detectVerifyPlan(targetDir, forceSerial = false, { changedFiles,
     serialSteps.push(...additions.map((st) => ({ ...st, cwd: st.cwd || targetDir, relDir: st.relDir || '' })));
     if (additions.length) contractSource += `+plan-merge(${additions.length})`;
   }
-  return forceSerial
-    ? { parallel_checks: [], serial_steps: [...parallelChecks, ...serialSteps], skipped_steps: skippedSteps, plan_mode: planMode, contract_source: contractSource, plan_merged_count: planMergedCount, skipped_stacks: skippedStacks }
-    : { parallel_checks: parallelChecks, serial_steps: serialSteps, skipped_steps: skippedSteps, plan_mode: planMode, contract_source: contractSource, plan_merged_count: planMergedCount, skipped_stacks: skippedStacks };
+  return {
+    stacks: stacks.map(stackLabel),
+    parallel_checks: forceSerial ? [] : parallelChecks,
+    serial_steps: forceSerial ? [...parallelChecks, ...serialSteps] : serialSteps,
+    skipped_steps: skippedSteps, plan_mode: planMode, contract_source: contractSource,
+    plan_merged_count: planMergedCount, skipped_stacks: skippedStacks,
+  };
 }
 
 const formatStepCmd = (step) => step.displayCommand || [step.cmd, ...step.args].join(' ');
@@ -386,19 +402,33 @@ function runStepAsync(step, targetDir, timeoutSec = DEFAULT_TIMEOUT_SEC, signal)
       settled = true; clearTimeout(timer); signal?.removeEventListener('abort', onAbort); cleanup();
       resolve({ stage: step.stage, command: formatStepCmd(step), ...stepLocation(step, targetDir), exit_code: code, timed_out: timedOut, aborted, duration_ms: Date.now() - startedAt, output: `${output}${extra}` });
     };
-    const onAbort = () => { aborted = true; terminateProcessTree(child).finally(() => finish(130, '\n[VerifyGate] FAIL-FAST ABORTED')); };
+    const finishChild = (code, extra = '') => {
+      if (aborted) return finish(130, '\n[VerifyGate] FAIL-FAST ABORTED');
+      if (timedOut) return finish(124, `\n[VerifyGate] STEP TIMEOUT (${timeoutSec}s)`);
+      finish(code ?? 1, extra);
+    };
+    const onAbort = () => {
+      if (settled || timedOut || aborted) return;
+      aborted = true;
+      clearTimeout(timer);
+      terminateProcessTree(child).finally(() => finishChild());
+    };
     if (signal?.aborted) { aborted = true; cleanup(); return resolve({ stage: step.stage, command: formatStepCmd(step), ...stepLocation(step, targetDir), exit_code: 130, timed_out: false, aborted: true, duration_ms: 0, output: '[VerifyGate] FAIL-FAST ABORTED' }); }
     try {
       const spec = buildWinCmdSpawn(step.cmd, execArgs);
       child = spawn(spec.cmd, spec.args, { cwd: step.cwd || targetDir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: spec.isWinCmd, detached: process.platform !== 'win32' });
     } catch (e) { return finish(1, e.message); }
-    timer = timeoutSec > 0 ? setTimeout(() => { timedOut = true; terminateProcessTree(child).finally(() => finish(124, `\n[VerifyGate] STEP TIMEOUT (${timeoutSec}s)`)); }, timeoutSec * 1000) : null;
+    timer = timeoutSec > 0 ? setTimeout(() => {
+      if (settled || aborted || timedOut) return;
+      timedOut = true;
+      terminateProcessTree(child).finally(() => finishChild());
+    }, timeoutSec * 1000) : null;
     timer?.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', (c) => { output += c; }); child.stderr.on('data', (c) => { output += c; });
-    child.on('error', (e) => finish(1, e.message));
-    child.on('close', (code) => finish(code ?? 1));
+    child.on('error', (e) => finishChild(1, e.message));
+    child.on('close', (code) => finishChild(code));
   });
 }
 

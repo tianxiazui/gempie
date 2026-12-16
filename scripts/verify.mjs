@@ -158,15 +158,22 @@ try {
 
 try {
   const agOut = workerReport('agents');
+  const agents = Array.isArray(agOut.agents) ? agOut.agents : [];
+  const fromLibrary = agents.filter((agent) => agent?.ext === '.toml' &&
+    agent.model_source === 'magpie-library' && agent.healthy === true);
+  if (fromLibrary.length) {
+    console.error(`[提示] ${fromLibrary.length} 个预设缺少 TOML 顶层 model。确认要用 Magpie 覆盖已有模型绑定后，可执行 node "${path.join(CONTROL_ROOT, 'scripts', 'codex-worker.mjs')}" agents --fix；如模型绑定已变更，同步后建议重跑 deploy.ps1 刷新部署记录`);
+  }
   check(`codex-worker agents 零告警 (ok=${agOut.ok_count}/${agOut.total})`,
     agOut.ok && Array.isArray(agOut.agents) && agOut.total === agOut.agents.length &&
     agOut.ok_count >= requiredPresets.length && agOut.warning_count === 0 && agOut.fallback_count === 0);
   for (const name of requiredPresets) {
-    const matches = agOut.agents.filter((agent) => agent?.name === name);
+    const matches = agents.filter((agent) => agent?.name === name);
     const agent = matches[0];
     check(`预设 ${name} 已明确绑定健康模型`, matches.length === 1 && agent.healthy === true &&
       agent.ext === '.toml' && agent.model_source === 'toml' && typeof agent.model === 'string' &&
-      agent.model.trim().length > 0 && Array.isArray(agent.warnings) && agent.warnings.length === 0);
+      agent.model.trim().length > 0 && Array.isArray(agent.warnings) && agent.warnings.length === 0,
+      matches.length === 1 ? `模型来源=${agent.model_source}，文件=${agent.file} ${agent.warnings?.join('、') || ''}` : `匹配数量=${matches.length}`);
   }
 } catch (e) { check('codex-worker agents', false, e.message); }
 

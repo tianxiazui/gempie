@@ -548,6 +548,83 @@ try {
   );
   assert.ok(selfAuditBoundaryRun.summary_counts.skipped_self_audit_dirs >= 1);
 
+  // 7) 跨天会话保留历史 Harness 标识，仅统计窗口内的步骤与摩擦信号。
+  assert.equal(acceptanceRun.matched_conversations[0].window_step_count, 3, '缺少 created_at 的步骤应全部计入窗口');
+  fs.writeFileSync(
+    cursorPath,
+    JSON.stringify({ last_run_at: '2026-12-14T13:00:30.000Z', conversations: {}, tasks: {} }),
+    'utf8'
+  );
+  const windowId = 'conv-window-filter';
+  const windowLogs = path.join(tmpBrain, windowId, '.system_generated', 'logs');
+  fs.mkdirSync(windowLogs, { recursive: true });
+  fs.writeFileSync(
+    path.join(windowLogs, 'transcript.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-14T13:00:00Z', content: '/harness-auto 修复跨天任务' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-14T13:00:10Z',
+        tool_calls: [
+          { name: 'read_file', args: { Path: 'D:\\repo\\src\\auth.ts' } },
+          { name: 'edit_file', args: { Path: 'D:\\repo\\src\\auth.ts' } },
+        ],
+      }),
+      JSON.stringify({
+        type: 'GENERIC',
+        created_at: '2026-12-14T13:00:29.999Z',
+        content: '[BeforeTool Guard 拦截]\nCommand exited with code 1\nCODEX_TIMEOUT',
+      }),
+      JSON.stringify({ type: 'GENERIC', created_at: '2026-12-15T01:00:00Z', content: '[CODEX_INFRA_QUOTA]' }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+  const windowRun = runAt('2026-12-15T01:01:00Z', '--dry-run');
+  const windowConv = windowRun.matched_conversations.find((entry) => entry.conversation_id === windowId);
+  assert.ok(windowConv, windowId);
+  assert.equal(windowConv.window_step_count, 1);
+  assert.equal(windowConv.signals.before_tool_denies, 0);
+  assert.equal(windowConv.signals.non_zero_commands, 0);
+  assert.equal(windowConv.signals.main_agent_read_files, 0);
+  assert.equal(windowConv.signals.main_agent_write_edits, 0);
+  assert.equal(windowConv.signals.codex_infra_errors, 1);
+  assert.deepEqual(windowConv.friction_snippets, ['[CODEX_INFRA_QUOTA]']);
+
+  // 8) 首批提交推进全局游标后，待处理会话仍需按原窗口统计摩擦。
+  const batchBrain = path.join(tmpBrain, 'batch');
+  const batchStart = '2026-12-14T13:00:30.000Z';
+  fs.writeFileSync(cursorPath, JSON.stringify({ last_run_at: batchStart, conversations: {}, tasks: {} }), 'utf8');
+  for (const [id, createdAt] of [
+    ['conv-batch-a', '2026-12-14T13:02:00Z'],
+    ['conv-batch-b', '2026-12-14T13:01:00Z'],
+  ]) {
+    const logs = path.join(batchBrain, id, '.system_generated', 'logs');
+    fs.mkdirSync(logs, { recursive: true });
+    const transcript = path.join(logs, 'transcript.jsonl');
+    fs.writeFileSync(transcript, [
+      JSON.stringify({ type: 'USER_INPUT', created_at: batchStart, content: '/harness-auto 分批审计' }),
+      JSON.stringify({ type: 'GENERIC', created_at: createdAt, content: 'CODEX_TIMEOUT' }),
+    ].join('\n') + '\n', 'utf8');
+    const mtime = new Date(createdAt);
+    fs.utimesSync(transcript, mtime, mtime);
+  }
+  const runBatch = (timestamp, mode) => JSON.parse(execFileSync(process.execPath, [
+    '--import', `data:text/javascript,Date.now=()=>${Date.parse(timestamp)}`,
+    digestScript, '--brain-dir', batchBrain, '--max-sessions', '1', mode,
+  ], { encoding: 'utf8', env }));
+  const firstBatch = runBatch('2026-12-14T13:03:00Z', '--commit');
+  assert.equal(firstBatch.committed, true);
+  assert.deepEqual(firstBatch.matched_conversations.map(entry => entry.conversation_id), ['conv-batch-a']);
+  assert.equal(firstBatch.matched_conversations[0].signals.codex_infra_errors, 1);
+  assert.equal(JSON.parse(fs.readFileSync(cursorPath, 'utf8')).last_run_at, '2026-12-14T13:03:00.000Z');
+
+  for (const mode of ['--dry-run', '--commit']) {
+    const secondBatch = runBatch('2026-12-14T13:04:00Z', mode);
+    assert.deepEqual(secondBatch.matched_conversations.map(entry => entry.conversation_id), ['conv-batch-b']);
+    assert.equal(secondBatch.matched_conversations[0].signals.codex_infra_errors, 1, mode);
+  }
+  assert.deepEqual(runBatch('2026-12-14T13:05:00Z', '--dry-run').matched_conversations, []);
+
   console.log('AUDIT_DIGEST_SMOKE_OK');
 } finally {
   fs.rmSync(tmpHarness, { recursive: true, force: true });

@@ -38,6 +38,20 @@ test('嵌套测试实际执行，失败传递至验证进程', (context) => {
   assert.match(JSON.parse(result.stdout).steps[0].diagnostic, /nested-failure/);
 });
 
+test('覆盖模式优先报告实际执行的计划来源', (context) => {
+  const root = workspace(context);
+  const planPath = path.join(root, 'plan.md');
+  writeFile(planPath, '## 验证\n- `exit 0`\n');
+  writeFile(path.join(root, '.gempie-verify.json'), JSON.stringify({
+    parallel: [{ name: 'configured', cmd: process.execPath, args: ['--version'] }],
+  }));
+  const plan = detectVerifyPlan(root, false, { planPath, planMode: 'override' });
+  assert.equal(plan.contract_source, 'plan-override');
+  assert.deepEqual(plan.parallel_checks, []);
+  assert.deepEqual(plan.serial_steps.map(step => step.stage), ['PlanVerify']);
+  assert.equal(detectVerifyPlan(root, false, { planPath }).contract_source, 'config(.gempie-verify.json)');
+});
+
 test('空包清单保留 PowerShell 验证，合并模式追加计划并传递失败', (context) => {
   const root = workspace(context);
   const planPath = path.join(root, 'plan.md');
@@ -106,3 +120,76 @@ test('全量与增量语法检查覆盖第 30 个文件之后的错误', (contex
   assert.equal(result.status, 1, result.stdout);
   assert.ok(JSON.parse(result.stdout).steps.some(step => step.command.endsWith('file-130.js') && step.exit_code === 1));
 });
+
+test('缺少 go 工具链时保留 Go 栈并跳过类型检查、测试和构建', (context) => {
+  const root = workspace(context);
+  writeFile(path.join(root, 'go.mod'), 'module example\n');
+  const originalPath = process.env.PATH;
+  let plan;
+  try {
+    process.env.PATH = root;
+    plan = detectVerifyPlan(root, false);
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  }
+  assert.ok(plan.stacks.includes('Go'));
+  for (const steps of [plan.parallel_checks, plan.serial_steps]) {
+    assert.equal(steps.some(step => /^go(?:\.exe)?$/i.test(path.basename(step.cmd))), false);
+  }
+  for (const stage of ['Typecheck', 'Test', 'Build']) {
+    const skipped = plan.skipped_steps.find(step => step.stage === stage);
+    assert.ok(skipped, `缺少 ${stage} 跳过记录`);
+    assert.equal(skipped.skip_reason, '未检测到 go 工具链');
+  }
+});
+
+test('PATH 变化后重新探测 go 工具链', (context) => {
+  const root = workspace(context);
+  const toolDir = path.join(root, 'bin');
+  writeFile(path.join(root, 'go.mod'), 'module example\n');
+  writeFile(path.join(toolDir, process.platform === 'win32' ? 'go.cmd' : 'go'), '');
+  const originalPath = process.env.PATH;
+  try {
+    process.env.PATH = root;
+    const missing = detectVerifyPlan(root, false);
+    assert.ok(missing.skipped_steps.some(step => step.stage === 'Typecheck'));
+
+    process.env.PATH = toolDir;
+    const available = detectVerifyPlan(root, false);
+    assert.equal(available.skipped_steps.some(step => step.stage === 'Typecheck'), false);
+    assert.equal(available.parallel_checks.some(step => step.stage === 'Typecheck'), true);
+    assert.equal(available.serial_steps.some(step => step.stage === 'Build'), true);
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  }
+});
+
+for (const planMode of ['override', 'merge']) {
+  test(`${planMode} 模式提取独立及列表反引号验证命令并忽略说明文字`, (context) => {
+    const root = workspace(context);
+    const planPath = path.join(root, 'plan.md');
+    const commands = ['plain', 'dash', 'star'].map(name =>
+      `node -e "require('node:fs').writeFileSync('${name}.txt', 'ok')"`);
+    writeFile(planPath, [
+      '## 验证命令',
+      '以下命令用于验证当前工作区。',
+      '`' + commands[0] + '`',
+      '- `' + commands[1] + '`',
+      '* `' + commands[2] + '`',
+      '说明文字中的 `exit 9` 仅为示例。',
+      '',
+    ].join('\n'));
+    const plan = detectVerifyPlan(root, false, { planPath, planMode });
+    assert.deepEqual(plan.serial_steps.map(step => step.stage), [
+      'PlanVerify', 'PlanVerify', 'PlanVerify',
+    ]);
+    const result = runNode(runner, ['--dir', root, '--plan', planPath, '--plan-mode', planMode]);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.deepEqual(JSON.parse(result.stdout).steps.map(step => step.exit_code), [0, 0, 0]);
+    for (const name of ['plain', 'dash', 'star']) {
+      assert.equal(fs.readFileSync(path.join(root, `${name}.txt`), 'utf8'), 'ok');
+    }
+  });
+}

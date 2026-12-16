@@ -3,9 +3,25 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveConcurrencyConfig } from '../scripts/harness-lib.mjs';
-import { AimdConcurrencyLimiter, PathLeaseTable, commitHardlinkOverlay, createHardlinkOverlay, runDagNodes } from '../scripts/dag-scheduler.mjs';
+import { AimdConcurrencyLimiter, PathLeaseTable, commitHardlinkOverlay, createHardlinkOverlay, normalizeDagNodes, runDagNodes } from '../scripts/dag-scheduler.mjs';
 import { runDirectHttpWorker } from '../scripts/worker-runtime.mjs';
 import { makeTempDir, rmTempDir, startMockResponsesServer, writeFile } from './helpers/fixture.mjs';
+
+test('数字零节点可作为下游依赖参与调度', async () => {
+  const nodes = normalizeDagNodes({ nodes: [
+    { id: 'next', spec: 'verify', deps: [0] },
+    { id: 0, spec: 'prepare' },
+  ] });
+  const order = [];
+  await runDagNodes({
+    nodes, maxConcurrent: 2,
+    runNodeFn: async (node) => {
+      order.push(node.id);
+      return { exit_code: 0 };
+    },
+  });
+  assert.deepEqual(order, ['0', 'next']);
+});
 
 test('GEMPIE_MAX_CONCURRENT 三层优先级解析: CLI > env > config.toml > 默认 10', () => {
   const root = makeTempDir('mhk-env-');

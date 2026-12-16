@@ -51,8 +51,8 @@ function verificationFixture(context) {
   `);
   const dataCommand = path.join(root, 'data');
   writeFile(dataCommand, 'process.exit(9)');
-  function verify(explicit = data) {
-    const result = spawnSync(process.execPath, [path.join(scripts, 'verify.mjs')], {
+  function run(script, args, explicit = data) {
+    const result = spawnSync(process.execPath, [path.join(scripts, script), ...args], {
       cwd: root, encoding: 'utf8', timeout: 20000, windowsHide: true,
       env: {
         ...process.env, NODE_TEST_CONTEXT: 'child-v8', USERPROFILE: root, HOME: root,
@@ -64,7 +64,9 @@ function verificationFixture(context) {
     assert.ifError(result.error);
     return result;
   }
-  return { verify, data, dataCommand, marker, hooksPath, hooks, agents };
+  const verify = (explicit) => run('verify.mjs', [], explicit);
+  const fixAgents = () => run('codex-worker.mjs', ['agents', '--fix']);
+  return { verify, fixAgents, data, dataCommand, marker, hooksPath, hooks, agents };
 }
 
 test('显式目录优先于 Magpie 查询，嵌套测试执行，错误的 Hook 路径被拒绝', (context) => {
@@ -96,6 +98,37 @@ test('Magpie 查询失败、缺失、空值、相对路径和重复 files 均终
     assert.match(result.stderr, /\[FAIL\] magpie data/);
     assert.equal(fs.existsSync(marker), false);
   }
+});
+
+test('十个预设仅有 Magpie 模型时自检指出来源，显式同步后全部通过', (context) => {
+  const { verify, fixAgents, data, agents } = verificationFixture(context);
+  const libraryPath = path.join(data, 'library.json');
+  const library = JSON.parse(fs.readFileSync(libraryPath, 'utf8'));
+  const role = "developer_instructions = '保留角色正文'\r\n";
+  library.subagents = fs.readdirSync(agents).map((file) => {
+    writeFile(path.join(agents, file), role);
+    return { name: path.basename(file, '.toml'), model: 'auto/gpt-6.2-sol', agents: ['codex'] };
+  });
+  writeFile(libraryPath, JSON.stringify(library));
+  const before = verify();
+  assert.equal(before.status, 1);
+  assert.equal(before.stderr.match(/\[FAIL\]/g)?.length, 11, before.stderr);
+  assert.match(before.stderr, /fast-coder.*magpie-library/);
+  assert.match(before.stderr, /agents --fix/);
+  for (const file of fs.readdirSync(agents)) assert.equal(fs.readFileSync(path.join(agents, file), 'utf8'), role);
+
+  const fixed = fixAgents();
+  assert.equal(fixed.status, 0, fixed.stderr);
+  const report = JSON.parse(fixed.stdout);
+  assert.equal(report.ok_count, 10);
+  assert.equal(report.fallback_count, 0);
+  for (const agent of report.agents) {
+    assert.equal(agent.model_source, 'toml');
+    assert.equal(agent.model, 'auto/gpt-6.2-sol');
+    assert.ok(fs.readFileSync(agent.file, 'utf8').includes(role));
+  }
+  const after = verify();
+  assert.equal(after.status, 0, after.stderr);
 });
 
 test('额外健康预设无法替代指定名称、继承模型或未注册模型', (context) => {

@@ -26,7 +26,7 @@ const HARNESS_SIGNAL_RE =
   /(?:harness-auto|handoff\.mjs|codex-worker\.mjs|run-verify\.mjs|verify-gate|rubric-judge|doc-garden|postmortem)/i;
 const SELF_AUDIT_MARKER = '[HARNESS_DAILY_AUDIT]';
 const FRICTION_RE =
-  /(?:\[BeforeTool Guard 拦截\]|Command exited with code [1-9]\d*|CODEX_TOOL_HOST_BROKEN|CODEX_SANDBOX_STALL|CODEX_TIMEOUT|JUDGE_FAILED|JUDGE_EVIDENCE_INVALID|ARCHIVE_GATE_BLOCKED|SCOPE_OVERLAP|QUEUE_NOT_CONSUMED|VERIFY_EVIDENCE_INVALID|INVALID_PHASE_TRANSITION|STALE_TASK_ATTEMPT)/g;
+  /(?:\[BeforeTool Guard 拦截\]|Command exited with code [1-9]\d*|CODEX_TOOL_HOST_BROKEN|CODEX_SANDBOX_STALL|CODEX_TIMEOUT|CODEX_INFRA_QUOTA|JUDGE_FAILED|JUDGE_EVIDENCE_INVALID|ARCHIVE_GATE_BLOCKED|SCOPE_OVERLAP|QUEUE_NOT_CONSUMED|VERIFY_EVIDENCE_INVALID|INVALID_PHASE_TRANSITION|STALE_TASK_ATTEMPT)/g;
 const FILE_READ_HEADER_RE =
   /^\s*(?:Created At:[^\r\n]*\r?\nCompleted At:[^\r\n]*\r?\n)*Showing lines \d+-\d+ of \d+(?:\r?\n|$)/;
 const EVIDENCE_INVALID_RE = /VERIFY_EVIDENCE_INVALID|JUDGE_EVIDENCE_INVALID/g;
@@ -147,7 +147,7 @@ function isHarnessPlanPath(filePath) {
   return norm.includes('/.gempie/runtime/') || norm.includes('/.gemini/');
 }
 
-function analyzeTranscriptFile(transcriptPath, convId, stat) {
+function analyzeTranscriptFile(transcriptPath, convId, stat, sinceMs = null) {
   const raw = readUtf8(transcriptPath);
   const lines = raw.split(/\r?\n/).filter(Boolean);
   let hasHarnessActivity = false;
@@ -169,6 +169,7 @@ function analyzeTranscriptFile(transcriptPath, convId, stat) {
   const frictionSeen = new Set();
   const modelsUsed = new Set();
   let lastCreatedAt = null;
+  let windowStepCount = 0;
 
   const pushFriction = (snippet) => {
     const clean = normalizeText(snippet, 160);
@@ -184,6 +185,9 @@ function analyzeTranscriptFile(transcriptPath, convId, stat) {
     } catch {
       continue;
     }
+    const entryMs = entry.created_at ? Date.parse(entry.created_at) : NaN;
+    const inWindow = !(Number.isFinite(sinceMs) && Number.isFinite(entryMs) && entryMs < sinceMs);
+    if (inWindow) windowStepCount++;
     if (entry.created_at) {
       lastCreatedAt = entry.created_at;
     }
@@ -229,7 +233,7 @@ function analyzeTranscriptFile(transcriptPath, convId, stat) {
           if (HARNESS_SIGNAL_RE.test(target)) {
             hasHarnessActivity = true;
           }
-          if (target && !isHarnessPlanPath(target)) {
+          if (inWindow && target && !isHarnessPlanPath(target)) {
             signals.main_agent_read_files++;
           }
         } else if (
@@ -239,21 +243,21 @@ function analyzeTranscriptFile(transcriptPath, convId, stat) {
           name === 'write_to_file'
         ) {
           const target = String(args.Path || args.TargetFile || '');
-          if (target && !isHarnessPlanPath(target)) {
+          if (inWindow && target && !isHarnessPlanPath(target)) {
             signals.main_agent_write_edits++;
           }
         } else if (name === 'run_command') {
           const cmd = String(args.CommandLine || '');
           if (/\bhandoff\.mjs\b/i.test(cmd)) {
-            signals.handoff_calls++;
+            if (inWindow) signals.handoff_calls++;
             hasHarnessActivity = true;
           }
           if (/\bcodex-worker\.mjs\b/i.test(cmd)) {
-            signals.codex_worker_calls++;
+            if (inWindow) signals.codex_worker_calls++;
             hasHarnessActivity = true;
           }
           if (/\brun-verify\.mjs\b/i.test(cmd)) {
-            signals.run_verify_calls++;
+            if (inWindow) signals.run_verify_calls++;
             hasHarnessActivity = true;
           }
         }
@@ -261,10 +265,10 @@ function analyzeTranscriptFile(transcriptPath, convId, stat) {
     }
 
     const content = typeof entry.content === 'string' ? entry.content : '';
-    if (content) {
-      if (HARNESS_SIGNAL_RE.test(content)) {
-        hasHarnessActivity = true;
-      }
+    if (content && HARNESS_SIGNAL_RE.test(content)) {
+      hasHarnessActivity = true;
+    }
+    if (inWindow && content) {
       if (entry.type === 'GENERIC' && entry.status !== 'ERROR' &&
           FILE_READ_HEADER_RE.test(content) &&
           !/Command exited with code [1-9]\d*/.test(content) &&
@@ -278,7 +282,7 @@ function analyzeTranscriptFile(transcriptPath, convId, stat) {
         for (const tag of matches) {
           if (tag.includes('BeforeTool')) signals.before_tool_denies++;
           else if (tag.startsWith('Command exited')) signals.non_zero_commands++;
-          else if (/CODEX_(?:TOOL_HOST_BROKEN|SANDBOX_STALL|TIMEOUT)/.test(tag)) {
+          else if (/CODEX_(?:TOOL_HOST_BROKEN|SANDBOX_STALL|TIMEOUT|INFRA_QUOTA)/.test(tag)) {
             signals.codex_infra_errors++;
           } else {
             signals.judge_or_gate_blocks++;
@@ -302,6 +306,7 @@ function analyzeTranscriptFile(transcriptPath, convId, stat) {
       conversation_id: convId,
       updated_at: lastCreatedAt || new Date(stat.mtimeMs).toISOString(),
       step_count: lines.length,
+      window_step_count: windowStepCount,
       models: Array.from(modelsUsed),
       user_requests: userRequests,
       signals,
@@ -546,12 +551,17 @@ function main() {
     }
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    // 首轮延后的 null 表示从头统计，后续轮次必须保留这个起点。
+    const windowStart = (prev) => prev?.deferred_since_ms === null ? null : sinceMs;
     for (const cand of candidates.slice(0, maxSessions)) {
-      const parsed = analyzeTranscriptFile(cand.tPath, cand.convId, cand.stat);
+      const prev = prevConvs[cand.convId];
+      const convSinceMs = prev?.analyzed_until_ms ?? prev?.deferred_since_ms ?? windowStart(prev);
+      const parsed = analyzeTranscriptFile(cand.tPath, cand.convId, cand.stat, convSinceMs);
       nextConvs[cand.convId] = {
         mtime_ms: cand.mtimeMs,
         size: cand.stat.size,
         kind: parsed.kind,
+        analyzed_until_ms: nowMs,
       };
       if (parsed.kind === 'matched') {
         matchedConversations.push(parsed.conversation);
@@ -562,6 +572,16 @@ function main() {
       } else {
         skippedNonHarnessDirs++;
       }
+    }
+    for (const cand of candidates.slice(maxSessions)) {
+      const prev = prevConvs[cand.convId];
+      nextConvs[cand.convId] = {
+        mtime_ms: prev?.mtime_ms ?? 0,
+        size: prev?.size ?? 0,
+        kind: prev?.kind ?? 'deferred',
+        ...(prev?.analyzed_until_ms != null ? { analyzed_until_ms: prev.analyzed_until_ms } : {}),
+        deferred_since_ms: prev?.deferred_since_ms ?? prev?.analyzed_until_ms ?? windowStart(prev),
+      };
     }
   }
 

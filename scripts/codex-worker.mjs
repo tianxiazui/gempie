@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  acquireKernelLock,
   normalizeDirKey,
   parseJudgeEvidenceText,
   ensureCodexAgentTomlModel,
@@ -13,7 +14,9 @@ import {
   formatCompactTimestamp,
   getHarnessPaths,
   inspectTaskCore,
+  isCompleteJudgeReport,
   isExistingFile,
+  isStrictlyCompleteJudgeVerdict,
   parseCliArgs as parseCliArgsLib,
   parseTomlTable,
   readJsonLinesSafe,
@@ -25,7 +28,11 @@ import {
   resolveMagpieLibraryJsonPath,
   resolveTaskCore,
   runWithConcurrency,
+  splitJudgeReviewerSections,
   succeed,
+  summarizeJudgeVerdicts,
+  withKernelLock,
+  writeJson,
   writeUtf8,
 } from './harness-lib.mjs';
 import { archiveTaskCore, buildReviewPack, updateTaskStatus } from './handoff.mjs';
@@ -39,12 +46,15 @@ import {
   loadCatalogModelSlugs,
   loadMagpieAgentPresets,
   probeMagpieCodex,
+  normalizeAgentIdentity,
   resolveAgentPreset,
   resolveEffectiveWorkerConfig,
 } from './worker-runtime.mjs';
 import { executeWorkerPool, planWorkerBatches, runPipelineCore, validateWorkerPlans } from './dag-scheduler.mjs';
 
 const { CONTROL_ROOT, LOGS_DIR, TELEMETRY_LOG_PATH } = getHarnessPaths();
+const MAX_SAME_ATTEMPT_IMPL_FIX = 2;
+const JUDGE_NO_EXTERNAL_SKILL_HINT = '评分规则、输出格式与增量复审要求均已内联于本提示，禁止读取 .codex/skills 或 .gemini 目录下的 SKILL.md 及主目录配置文件。';
 const SUBCOMMANDS = new Set(['probe', 'agents', 'run', 'parallel', 'research', 'judge', 'precheck', 'gate', 'pipeline', 'rework', 'stats', 'help']);
 const BOOLEAN_FLAGS = new Set([
   'resume-last', 'fresh', 'resume', 'no-auto-preset', 'fix', 'no-verify', 'no-judge',
@@ -61,7 +71,7 @@ function parseParallelSpecs(flags) {
   if (Array.isArray(flags.spec)) rawList.push(...flags.spec.map((s) => String(s).trim()).filter(Boolean));
   if (typeof flags['spec-file'] === 'string' && flags['spec-file'].trim()) rawList.push(flags['spec-file'].trim());
   return rawList.map((entry) => {
-    const m = entry.match(/^([a-z][a-z0-9-]{1,}):(.+)$/i);
+    const m = entry.match(/^([a-z][a-z0-9-]{1,})\s*:(.+)$/i);
     return {
       agentName: m ? m[1].trim() : '',
       specFile: path.resolve(m ? m[2].trim() : entry),
@@ -86,8 +96,8 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
   const label = `${tag.toUpperCase()}${num}`;
   const catalogSlugs = loadCatalogModelSlugs(codexHome);
   const allPresets = loadMagpieAgentPresets(codexHome, catalogSlugs);
-  const defaultAgent = opts.agent || (actionName === 'research' && !flagsNoAuto(opts) ? 'file-searcher' : '');
-  const agentName = item.agentName || defaultAgent;
+  const defaultAgent = String(opts.agent || '').trim() || (actionName === 'research' && !flagsNoAuto(opts) ? 'file-searcher' : '');
+  const agentName = String(item.agentName || defaultAgent).trim();
   const agentPreset = agentName ? resolveAgentPreset(agentName, codexHome, allPresets, failCli) : null;
   const wCfg = resolveEffectiveWorkerConfig({
     modelOverride: opts.model,
@@ -105,12 +115,18 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
   });
   const attemptSummaryFile = path.join(LOGS_DIR, `${baseName}-attempt-${nextAttempt}-${tag}${num}-summary.md`);
   const attemptRunLogFile = path.join(LOGS_DIR, `${baseName}-attempt-${nextAttempt}-${tag}${num}-run.log`);
+  const gitHint = !opts.rawSpec && !fs.existsSync(path.join(workDir, '.git'))
+    ? '[环境提示: 当前工作区无 .git，不要执行 git status/diff]\n'
+    : '';
+  const windowsHint = !opts.rawSpec && process.platform === 'win32'
+    ? '[环境提示: Windows PowerShell 5.1 禁用 Bash 花括号展开 {a,b}；沙箱内禁止读取主目录 .codex/.config；全量验证由外部 verify-gate 执行]\n'
+    : '';
   const rgHint = !opts.rawSpec && !hasRipgrepInstalled()
     ? '[环境提示: 本机未安装 rg (ripgrep)，检索代码请直接使用 git grep 或 PowerShell Select-String，不要调用 rg]\n'
     : '';
   const promptInput = opts.rawSpec
     ? specContent
-    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${rgHint}\n${specContent}`;
+    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${gitHint}${windowsHint}${rgHint}\n${specContent}`;
 
   return {
     id: label,
@@ -118,7 +134,7 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     index: num,
     label,
     spec_file: item.specFile,
-    scope_entries: extractScopeEntries(specContent),
+    scope_entries: extractScopeEntries(specContent, workDir),
     agent_preset: agentPreset ? {
       name: agentPreset.name, model: agentPreset.model, healthy: agentPreset.healthy,
       developer_instructions: agentPreset.developer_instructions,
@@ -138,6 +154,12 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     attempt_run_log_file: attemptRunLogFile,
     prompt_input: promptInput,
   };
+}
+
+function resolveEphemeralFlag(flags) {
+  if (flags['persist-session']) return false;
+  if (flags.ephemeral !== undefined) return Boolean(flags.ephemeral);
+  return true;
 }
 
 function flagsNoAuto(opts) {
@@ -225,7 +247,7 @@ function cmdStats(flags) {
       input_m: Number((a.uncached_in / 1e6).toFixed(2)),
       cached_m: Number((a.cached_in / 1e6).toFixed(2)),
       output_m: Number((a.out / 1e6).toFixed(2)),
-      output_tps: a.rate_ms > 0 && a.out > 0 ? Number((a.out / (a.rate_ms / 1000)).toFixed(1)) : 0,
+      output_tps: a.rate_ms > 0 ? Number(((a.out * 1000) / a.rate_ms).toFixed(1)) : 0,
       cache_hit_pct: totalIn > 0 ? Number(((a.cached_in / totalIn) * 100).toFixed(1)) : 0,
     };
   });
@@ -292,7 +314,7 @@ async function executeAction(actionName, flags, boundTask = null) {
     sandbox: actionName === 'research' || actionName === 'judge' ? 'read-only' : (flags.sandbox || 'workspace-write'),
     noSubagents: Boolean(flags['no-subagents']),
     requireGit: Boolean(flags['skip-git-check']) ? false : false,
-    ephemeral: flags.ephemeral !== undefined ? Boolean(flags.ephemeral) : actionName !== 'parallel',
+    ephemeral: resolveEphemeralFlag(flags),
     rawSpec: Boolean(flags['raw-spec']),
     noAutoPreset: Boolean(flags['no-auto-preset']),
     fastJudge: Boolean(flags.fast || flags.turbo),
@@ -306,8 +328,18 @@ async function executeAction(actionName, flags, boundTask = null) {
     ? planWorkerBatches(workers, concCfg, flags['allow-coarse-slice'])
     : { max_concurrent: Math.min(workers.length, concCfg.max_concurrent) };
   if (plan.code) return plan;
-  if (flags.reviewContext) {
-    for (const worker of workers) worker.prompt_input += `\n${flags.reviewContext}`;
+  if (!opts.rawSpec && flags.reviewContext) {
+    for (const worker of workers) {
+      worker.prompt_input += `\n${flags.reviewContext}`;
+      const keyPrev = flags.reviewContextByKey?.get(`${normalizeAgentIdentity(worker.agent_preset?.name)}|${normalizeDirKey(worker.spec_file)}`);
+      if (keyPrev) {
+        worker.prompt_input += `\n[增量复审模式: 仅复核你上一轮未达 4 分的维度、既定阻塞项与本次修复影响的维度，并按完整四维 5 分制格式输出全部四项评分及独立裁判结论]\n你上一轮裁决全文:\n${keyPrev}`;
+      }
+    }
+  }
+
+  if (opts.rawSpec && actionName === 'judge') {
+    for (const worker of workers) worker.prompt_input += `\n${JUDGE_NO_EXTERNAL_SKILL_HINT}`;
   }
 
   if (flags['dry-run']) {
@@ -328,7 +360,7 @@ async function executeAction(actionName, flags, boundTask = null) {
   const codexBin = findCodexBinary({ explicitBin: flags['codex-bin'] || '', noCache: Boolean(flags['no-probe-cache']) });
   const startedAt = Date.now();
   if (task && !flags['no-state'] && workers.some((worker) => worker.logical_sandbox !== 'read-only')) {
-    updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
+    await updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
   }
   const poolOut = await executeWorkerPool({
     workers,
@@ -366,6 +398,10 @@ async function executeAction(actionName, flags, boundTask = null) {
   return { ...payload, ok: failed.length === 0, exit_code: failed[0]?.exit_code || 0 };
 }
 
+function acquireJudgeLock(taskId) {
+  return acquireKernelLock(path.join(LOGS_DIR, `${taskId}.judge.lock`));
+}
+
 async function runJudge(task, flags) {
   const request = { ...flags, task: task.task_id };
   if (!parseParallelSpecs(request).length) request['spec-file'] = task.plan_path;
@@ -374,37 +410,237 @@ async function runJudge(task, flags) {
   if (!before.workspace_revision || !task.attempt_started_at || before.task.execution_token !== task.execution_token) {
     return { ok: false, code: 'JUDGE_CONTEXT_INVALID', exit_code: 2 };
   }
+  const lock = await acquireJudgeLock(task.task_id);
+  if (!lock.acquired) {
+    return {
+      ok: false,
+      code: 'JUDGE_IN_PROGRESS',
+      message: '当前任务已有正在执行的裁判进程，禁止并发重复派发。',
+      exit_code: 2,
+    };
+  }
+  try {
+    return await runLockedJudge(task, flags, request, before, lock);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function runLockedJudge(task, flags, request, before, lock) {
+  const judgeState = readJsonSafe(task.state_path, null);
+  const sameAttemptImplFixCount = judgeState && judgeState.same_attempt_impl_fix_token === task.execution_token
+    ? (Number(judgeState.same_attempt_impl_fix_count) || 0) : 0;
+  if (sameAttemptImplFixCount >= MAX_SAME_ATTEMPT_IMPL_FIX) {
+    return {
+      ok: false,
+      code: 'JUDGE_IMPL_FIX_LIMIT',
+      message: `当前轮次 (attempt ${task.attempt}) 已连续 ${sameAttemptImplFixCount} 次判定 IMPL_FIX，禁止继续在同轮零散点修后空转重审；请先通过 auto-fixer 或开启新 attempt 批量核销阻塞项后再复审。`,
+      same_attempt_impl_fix_count: sameAttemptImplFixCount,
+      exit_code: 2,
+    };
+  }
   const report = task.judge_report_path;
   const pack = buildReviewPack({ task });
   request.reviewContext = [
     readUtf8(pack.review_pack_path),
     '独立评审以上实际变更与验证证据。输出独立裁判结论（PASS、IMPL_FIX、ARCH_MISMATCH 或 EVIDENCE_ONLY），',
     '并分别按 5 分制输出需求贴合与 Scope 纯净度、边界与异常完备性、架构契约一致性、可运行证据完整度，每项格式为 名称: N/5。',
+    JUDGE_NO_EXTERNAL_SKILL_HINT,
   ].join('\n');
-  writeUtf8(report, '裁判进行中\n');
+  const isValidFailedVerdict = (text) => {
+    const s = summarizeJudgeVerdicts([text]);
+    return s.valid && !s.passed;
+  };
+  const findPreviousFailedJudge = () => {
+    const checkFile = (file) => {
+      if (!isExistingFile(file)) return '';
+      const text = readUtf8(file).replace(/裁判进行中/g, '').trim();
+      if (!text) return '';
+      const sec = splitJudgeReviewerSections(text);
+      return sec.valid && !sec.allNodesPass ? text : '';
+    };
+    const direct = checkFile(report);
+    if (direct) return direct;
+    try {
+      const prefix = `${task.task_id}-attempt-`;
+      const candidates = fs.readdirSync(LOGS_DIR)
+        .filter((name) => name.startsWith(prefix) && name.endsWith('-judge.md'))
+        .map((name) => ({ full: path.join(LOGS_DIR, name), mtime: fs.statSync(path.join(LOGS_DIR, name)).mtimeMs }))
+        .sort((a, b) => b.mtime - a.mtime);
+      for (const item of candidates) {
+        const text = checkFile(item.full);
+        if (text) return text;
+      }
+    } catch {}
+    return '';
+  };
+  const failedBodyByKey = new Map();
+  if (flags['only-failed-dimensions']) {
+    const previousSummary = findPreviousFailedJudge();
+    if (previousSummary) {
+      const sec = splitJudgeReviewerSections(previousSummary);
+      const callerSpecs = parseParallelSpecs(request);
+      const defaultAgent = String(request.agent || '').trim();
+      const requestedPairs = callerSpecs.length
+        ? callerSpecs.map((s) => ({ agent: String(s.agentName || defaultAgent).trim() || 'default', spec: s.specFile }))
+        : [{ agent: defaultAgent || 'default', spec: task.plan_path }];
+      if (sec.hasTags) {
+        const nextSpecPairs = [];
+        for (const reqPair of requestedPairs) {
+          const reqAgentNorm = normalizeAgentIdentity(reqPair.agent);
+          const reqSpecKey = normalizeDirKey(reqPair.spec);
+          const exactMatches = sec.sections.filter((s) =>
+            normalizeAgentIdentity(s.agent) === reqAgentNorm && s.spec && normalizeDirKey(s.spec) === reqSpecKey
+          );
+          if (exactMatches.length > 1) {
+            return { ok: false, code: 'AMBIGUOUS_JUDGE_HISTORY', message: '历史裁决存在重复的裁判与规格记录。', exit_code: 2 };
+          }
+          if (exactMatches.length === 1) {
+            if (isValidFailedVerdict(exactMatches[0].body)) {
+              nextSpecPairs.push(reqAgentNorm === 'default' ? reqPair.spec : `${reqPair.agent.trim()}:${reqPair.spec}`);
+              failedBodyByKey.set(`${reqAgentNorm}|${reqSpecKey}`, exactMatches[0].body);
+            }
+            continue;
+          }
+          const untagged = sec.sections.filter((s) =>
+            normalizeAgentIdentity(s.agent) === reqAgentNorm && !s.spec
+          );
+          const reqCount = requestedPairs.filter((p) =>
+            normalizeAgentIdentity(p.agent) === reqAgentNorm
+          ).length;
+          if (untagged.length > 1 || (untagged.length === 1 && reqCount > 1)) {
+            return { ok: false, code: 'AMBIGUOUS_JUDGE_HISTORY', message: '历史裁决存在无法唯一匹配的无规格裁判记录。', exit_code: 2 };
+          }
+          if (untagged.length === 1 && isValidFailedVerdict(untagged[0].body)) {
+            nextSpecPairs.push(reqAgentNorm === 'default' ? reqPair.spec : `${reqPair.agent.trim()}:${reqPair.spec}`);
+            failedBodyByKey.set(`${reqAgentNorm}|${reqSpecKey}`, untagged[0].body);
+          }
+        }
+        if (nextSpecPairs.length === 0) {
+          return { ok: false, code: 'NO_MATCHING_FAILED_REVIEWERS', message: '历史失败裁判与当前请求规格无匹配项。', exit_code: 2 };
+        }
+        delete request['spec-file'];
+        delete request.specs;
+        delete request.agent;
+        request.spec = nextSpecPairs;
+      } else if (requestedPairs.length === 1) {
+        request.reviewContext += `\n[增量复审模式: 仅复核上一轮裁判未达 4 分的维度、既定阻塞项与本次修复影响的维度，并按完整四维 5 分制格式输出全部四项评分及独立裁判结论]\n上轮裁决全文:\n${previousSummary}`;
+      } else {
+        return { ok: false, code: 'AMBIGUOUS_JUDGE_HISTORY', message: '无节点标记的历史裁决无法唯一匹配多个复审节点。', exit_code: 2 };
+      }
+    }
+  }
+  if (failedBodyByKey.size > 0) {
+    request.reviewContextByKey = failedBodyByKey;
+  }
   const result = await executeAction('judge', request, task);
   if (!result.ok) return result;
   const after = inspectTaskCore({ task: task.task_id });
   if (before.workspace_revision !== after.workspace_revision || after.task.execution_token !== task.execution_token) {
     return { ok: false, code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
   }
-  const reviews = result.results.map((item) => isExistingFile(item.summary_file) ? readUtf8(item.summary_file) : '');
-  const passed = reviews.every((text) => parseJudgeEvidenceText(text).validCore);
-  writeUtf8(report, [`Workspace-SHA256: ${before.workspace_revision}`, ...reviews,
-    ...(passed ? [] : ['独立裁判结论: IMPL_FIX'])].join('\n'));
-  return { ...result, judge_report_path: report, ok: passed, exit_code: passed ? 0 : 3, ...(!passed && { code: 'JUDGE_FAILED' }) };
+  const rawReviews = result.results.map((item) => isExistingFile(item.summary_file) ? readUtf8(item.summary_file) : '');
+  const summary = summarizeJudgeVerdicts(rawReviews);
+  if (!summary.valid) {
+    return {
+      ...result,
+      judge_report_path: report,
+      ok: false,
+      exit_code: 3,
+      code: flags['only-failed-dimensions'] ? 'JUDGE_INCOMPLETE_VERDICT' : 'JUDGE_FAILED',
+    };
+  }
+  const reviews = result.results.map((item, idx) => {
+    const text = rawReviews[idx];
+    const agentTag = item.subagent || 'default';
+    return `[裁判角色: ${agentTag} | 规格: ${item.spec_file || ''}]\n${text}\n[/裁判节点]`;
+  });
+  const passed = summary.passed;
+  const finalReport = [`Workspace-SHA256: ${before.workspace_revision}`, ...reviews,
+    ...(passed ? [] : [`独立裁判结论: ${summary.decision}`])].join('\n');
+  if (!isCompleteJudgeReport(finalReport)) {
+    return {
+      ...result,
+      judge_report_path: report,
+      ok: false,
+      exit_code: 3,
+      code: flags['only-failed-dimensions'] ? 'JUDGE_INCOMPLETE_VERDICT' : 'JUDGE_FAILED',
+    };
+  }
+  const tmpReport = `${report}.${process.pid}.${Date.now()}.tmp`;
+  writeUtf8(tmpReport, finalReport);
+  const stateLockPath = path.join(LOGS_DIR, `${task.task_id}.state.lock`);
+  const commit = await withKernelLock(stateLockPath, () => {
+    const liveState = readJsonSafe(task.state_path, null);
+    if (Number(liveState?.attempt) !== Number(task.attempt) ||
+        liveState?.execution_token !== task.execution_token || !lock.ownsLock()) {
+      fs.rmSync(tmpReport, { force: true });
+      return { drifted: true };
+    }
+    fs.renameSync(tmpReport, report);
+    const prevCount = liveState.same_attempt_impl_fix_token === task.execution_token
+      ? (Number(liveState.same_attempt_impl_fix_count) || 0) : 0;
+    const nextCount = passed !== true && summary.decision === 'IMPL_FIX' ? prevCount + 1 : 0;
+    liveState.same_attempt_impl_fix_count = nextCount;
+    liveState.same_attempt_impl_fix_token = task.execution_token;
+    writeJson(task.state_path, liveState);
+    return { drifted: false, nextCount };
+  });
+  if (commit.drifted) {
+    return { ok: false, code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
+  }
+  return {
+    ...result,
+    judge_report_path: report,
+    same_attempt_impl_fix_count: commit.nextCount,
+    ok: passed,
+    exit_code: passed ? 0 : 3,
+    ...(!passed && { code: 'JUDGE_FAILED' }),
+  };
 }
 
 async function runGate(flags) {
   let task = resolveHandoffTask(flags, { role: 'accept' });
   if (flags['dry-run']) return { action: 'gate-dry-run', task_id: task.task_id, verify: !flags['no-verify'], judge: !flags['no-judge'] };
   if (!task.attempt_started_at && !flags['no-verify']) {
-    updateTaskStatus({ task: task.task_id, phase: 'EXEC' });
+    await updateTaskStatus({ task: task.task_id, phase: 'EXEC' });
     task = resolveHandoffTask({ task: task.task_id });
   }
   const verify = flags['no-verify'] ? { skipped: true } : await runVerifyChild(task, flags);
   if (verify.exit_code) return { ok: false, stage: 'verify', verify, exit_code: verify.exit_code };
-  const judge = flags['no-judge'] ? { skipped: true } : await runJudge(task, flags);
+  let judgeFlags = flags;
+  const callerSpecs = parseParallelSpecs(flags);
+  const hasExplicitAgentSpec = callerSpecs.some((item) => Boolean(item.agentName));
+  if (!flags['no-judge'] && !flags.agent && !flags.model && !hasExplicitAgentSpec) {
+    const baseSpec = callerSpecs[0]?.specFile || task.plan_path;
+    const suggested = pipelineReviewers({ ...task, plan_path: baseSpec }, flags.fast ? 'fast' : 'full', '');
+    const { codex_home: codexHome } = probeMagpieCodex();
+    const presets = loadMagpieAgentPresets(codexHome, loadCatalogModelSlugs(codexHome));
+    const healthyTomlNames = new Set(presets.filter((p) => p.healthy && p.ext === '.toml' && p.model_source === 'toml' && typeof p.model === 'string' && p.model.trim()).map((p) => p.name));
+    const reviewers = suggested.agent ? [suggested.agent] : parseParallelSpecs(suggested).map((item) => item.agentName);
+    if (reviewers.length && reviewers.every((name) => healthyTomlNames.has(name))) {
+      if (suggested.spec) {
+        const { 'spec-file': _omit1, specs: _omit2, ...rest } = flags;
+        const specTargets = callerSpecs.length
+          ? reviewers.flatMap((agent) => callerSpecs.map((item) => `${agent}:${item.specFile}`))
+          : suggested.spec;
+        judgeFlags = { ...rest, spec: specTargets };
+      } else {
+        judgeFlags = { ...flags, ...suggested };
+      }
+    } else if (reviewers.length) {
+      const missing = reviewers.filter((name) => !healthyTomlNames.has(name));
+      return {
+        ok: false,
+        stage: 'judge',
+        code: 'JUDGE_PRESET_UNAVAILABLE',
+        message: `缺少或未绑定健康 TOML 模型的裁判预设: ${missing.join(', ')}`,
+        missing_presets: missing,
+        exit_code: 2,
+      };
+    }
+  }
+  const judge = flags['no-judge'] ? { skipped: true } : await runJudge(task, judgeFlags);
   if (judge.exit_code) return { ok: false, stage: 'judge', judge, exit_code: judge.exit_code };
   const archive = flags['auto-archive'] ? archiveTaskCore({ task: task.task_id }) : undefined;
   return { action: 'gate', verify, judge, archive, ok: archive?.ok ?? true, exit_code: archive?.exit_code ?? 0, code: archive?.code };
@@ -466,7 +702,7 @@ async function cmdPipeline(flags) {
       nextAttempt: attempt,
       codexHome,
       cfgTable,
-      opts: { agent, model: flags.model || '', effort: flags['reasoning-effort'] || '', subagentEffort: flags['subagent-effort'] || '', serviceTier: flags['service-tier'] || '', sandbox: 'workspace-write', ephemeral: false },
+      opts: { agent, model: flags.model || '', effort: flags['reasoning-effort'] || '', subagentEffort: flags['subagent-effort'] || '', serviceTier: flags['service-tier'] || '', sandbox: 'workspace-write', ephemeral: resolveEphemeralFlag(flags) },
       actionName: 'parallel',
       tag: label.toLowerCase(),
     }),

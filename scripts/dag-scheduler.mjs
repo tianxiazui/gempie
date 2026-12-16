@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   matchesScopeEntry,
   resolveTaskCore,
@@ -23,6 +24,7 @@ import {
   ensureSlimCodexConfig,
   parseJudgeEvidence,
   recordWorkerTelemetry,
+  runAppServerWorker,
   runCodexStreaming,
   runDirectHttpWorker,
   selectExecutionChannel,
@@ -251,7 +253,7 @@ export function normalizeDagNodes(dag = {}, fallbackSpecs = [], defaultAgent = '
           (node.channel !== undefined && !['auto', 'exec', 'http', 'app-server'].includes(node.channel))) invalidPlan('节点 spec、scope、channel 或 deps 无效。');
     }
     return dag.nodes.map((n, idx) => ({
-      id: String(n.id || `node-${idx + 1}`),
+      id: String(n.id ?? `node-${idx + 1}`),
       agent: String(n.agent || defaultAgent),
       channel: n.channel || '',
       spec: String(n.spec || ''),
@@ -433,6 +435,7 @@ export async function executeWorkerPool({
   timeoutSec = 900,
   stallTimeoutSec = 120,
   ttftTimeoutSec = 60,
+  quotaRetryDelayMs = 1500,
   quiet = false,
   actionName = 'parallel',
 }) {
@@ -467,7 +470,7 @@ export async function executeWorkerPool({
   if (neededSandboxes.size > 0 && codexBin?.bin && nodes.some((n) => nodeChannels.get(n.id) === 'app-server')) {
     ensureSlimCodexConfig(codexHome);
     for (const sb of neededSandboxes) {
-      const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: sb });
+      const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: sb, codexHome });
       if (ws) appServerEndpoints.set(sb, ws);
     }
   }
@@ -484,10 +487,31 @@ export async function executeWorkerPool({
         if (useAppServer && codexBin?.bin) {
           if (!appServerEndpoints.has(w.sandbox)) {
             ensureSlimCodexConfig(codexHome);
-            const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: w.sandbox });
+            const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: w.sandbox, codexHome });
             if (ws) appServerEndpoints.set(w.sandbox, ws);
           }
           remoteWsUrl = appServerEndpoints.get(w.sandbox) || '';
+          if (remoteWsUrl && typeof globalThis.WebSocket === 'function') {
+            return runAppServerWorker(remoteWsUrl, {
+              cwd: workDir,
+              input: w.prompt_input,
+              instructions: w.agent_preset?.developer_instructions || '',
+              model: w.model_for_cli,
+              effort: w.effective_effort,
+              subagentEffort: w.effective_subagent_effort,
+              enableSubagentLimits: !w.no_subagents,
+              serviceTier: w.service_tier,
+              sandbox: w.sandbox,
+              ephemeral: w.ephemeral !== false,
+              summaryFile: w.attempt_summary_file,
+              runLogFile: w.attempt_run_log_file,
+              quiet,
+              timeoutSec,
+              stallTimeoutSec,
+              ttftTimeoutSec,
+              onRateLimit,
+            });
+          }
         }
         const args = buildCodexArgs({
           workDir,
@@ -498,9 +522,9 @@ export async function executeWorkerPool({
           subagentEffortForCli: w.effective_subagent_effort,
           enableSubagentLimits: !w.no_subagents,
           serviceTierForCli: w.service_tier,
-          ephemeral: w.ephemeral,
+          ephemeral: w.ephemeral !== false,
           summaryFile: w.attempt_summary_file,
-          remoteWsUrl,
+          remoteWsUrl: '',
           ignoreUserConfig: false,
         });
         return runCodexStreaming(codexBin.bin, args, {
@@ -509,15 +533,15 @@ export async function executeWorkerPool({
           runLogFile: w.attempt_run_log_file,
           quiet,
           sandbox: w.sandbox,
+          channel: 'exec',
           timeoutSec,
           stallTimeoutSec,
           ttftTimeoutSec,
         });
       };
 
-      let res;
-      if (chosenChannel === 'http') {
-        res = await runDirectHttpWorker({
+      const runHttp = () => {
+        return runDirectHttpWorker({
           gatewayUrl,
           model: w.effective_model === 'inherit' ? 'auto/gpt-6.3-astra' : w.effective_model,
           effort: w.effective_effort,
@@ -528,16 +552,45 @@ export async function executeWorkerPool({
           summaryFile: w.attempt_summary_file,
           runLogFile: w.attempt_run_log_file,
           sandbox: w.logical_sandbox,
+          maxTurns: w.logical_sandbox === 'read-only' ? (actionName === 'judge' ? 18 : 16) : 8,
           allowedScope: w.scope_entries,
           timeoutSec,
           onRetry: onRateLimit,
         });
-        if (node.channel === 'auto' && w.logical_sandbox !== 'read-only' &&
-            res.exit_code === 2 && /HTTP 补丁无效/.test(res.summary || '') && codexBin?.bin) {
-          res = await runCliWithChannel(!codexBin?.is_override);
+      };
+
+      const retryQuota = async (result, retry, httpResult) => {
+        if (result.exit_code === 0 || (result.exit_code !== 75 && httpResult?.exit_code !== 75)) {
+          return result;
+        }
+        onRateLimit?.();
+        if (quotaRetryDelayMs > 0) await delay(quotaRetryDelayMs);
+        const next = await retry();
+        const retries_429 = (httpResult?.retries_429 || 0) + (result.retries_429 || 0) + 1 + (next.retries_429 || 0);
+        if (next.exit_code === 0) return { ...next, retries_429 };
+        const summary = next.summary || result.summary || httpResult?.summary || '';
+        const prefix = '[CODEX_INFRA_QUOTA]';
+        return {
+          ...next, retries_429, exit_code: 75,
+          summary: summary.startsWith(prefix) ? summary : `${prefix} ${summary}`,
+        };
+      };
+
+      let res;
+      if (chosenChannel === 'http') {
+        res = await runHttp();
+        const shouldFallback = w.logical_sandbox === 'read-only'
+          ? res.exit_code !== 0
+          : res.exit_code === 2 && /HTTP 补丁无效/.test(res.summary || '');
+        if (node.channel === 'auto' && codexBin?.bin && shouldFallback) {
+          const runFallback = () => runCliWithChannel(!codexBin.is_override);
+          res = await retryQuota(await runFallback(), runFallback, res);
         }
       } else {
-        res = await runCliWithChannel(chosenChannel === 'app-server');
+        const runCli = () => runCliWithChannel(chosenChannel === 'app-server');
+        const fallbackToHttp = node.channel === 'auto' && chosenChannel === 'app-server' &&
+          w.logical_sandbox === 'read-only' && gatewayUrl;
+        res = await retryQuota(await runCli(), fallbackToHttp ? runHttp : runCli);
       }
 
       const judgeFields = actionName === 'judge' ? {
@@ -567,6 +620,7 @@ export async function executeWorkerPool({
       return {
         ...judgeFields,
         label: w.label,
+        subagent: w.agent_preset?.name || 'default',
         spec_file: w.spec_file,
         channel: res.channel || chosenChannel,
         model: w.effective_model,
@@ -608,18 +662,45 @@ export async function runPipelineCore({
   const workers = tier === 'L0' ? [] : nodes.map((node, index) => {
     const specFile = path.resolve(node.spec);
     if (!isExistingFile(specFile)) invalidPlan(`切片不存在: ${specFile}`, 'SPEC_FILE_NOT_FOUND');
-    const worker = resolveWorkerFn({ ...node, label: `W${index + 1}`, specFile, attempt: task.attempt + 1 });
+    const label = `W${index + 1}`;
+    const worker = resolveWorkerFn({ ...node, label, specFile, attempt: task.attempt + 1 });
     const scope = node.scope.length ? node.scope : worker.scope_entries;
     if (!scope.length && worker.logical_sandbox !== 'read-only') invalidPlan(`可写节点 ${node.id} 缺少 Scope。`, 'SCOPE_EMPTY');
-    return { ...worker, id: node.id, deps: node.deps, channel: node.channel, scope_entries: scope };
+    return { ...worker, label, id: node.id, deps: node.deps, channel: node.channel, scope_entries: scope };
   });
   validateWorkerPlans(workers, allowOverlap);
   const plan = planWorkerBatches(workers, concurrencyCfg, allowCoarseSlice);
   if (plan.code) return plan;
   if (dryRun) return { ok: true, action: 'pipeline-dry-run', tier, auto_fix: autoFix, workers, ...plan, exit_code: 0 };
-  function beginAttempt() {
-    updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
-    task = resolveTaskCore({ task: task.task_id }).task;
+  async function beginAttempt() {
+    const statusRes = await updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
+    task = {
+      ...task,
+      execution_token: statusRes.execution_token,
+      attempt: statusRes.attempt,
+      attempt_started_at: statusRes.attempt_started_at,
+      phase: statusRes.phase,
+      verify_log_path: statusRes.verify_log_path,
+      judge_report_path: statusRes.judge_report_path,
+    };
+  }
+  async function markBlockedSafely(extraFlags = {}) {
+    const latest = resolveTaskCore({ task: task.task_id });
+    if (!latest.ok || latest.task.execution_token !== task.execution_token || latest.task.phase !== 'EXEC') {
+      return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
+    }
+    try {
+      await updateTaskStatus({
+        task: task.task_id, phase: 'BLOCKED',
+        'expected-token': task.execution_token, 'expected-phase': 'EXEC',
+        ...extraFlags,
+      });
+    } catch (err) {
+      if (err?.workflowCode === 'STALE_TASK_ATTEMPT') {
+        return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
+      }
+      throw err;
+    }
   }
   if (workers.length) {
     const scopeUnion = workers.flatMap((worker) => worker.scope_entries);
@@ -627,7 +708,7 @@ export async function runPipelineCore({
       const expanded = scopeAddCore({ task: task.task_id, add: [...new Set(scopeUnion)].join(','), reason: 'pipeline 自动汇总切片 Scope' });
       if (!expanded.ok) return expanded;
     }
-    beginAttempt();
+    await beginAttempt();
     const poolRes = await executeWorkerPool({
       workers,
       workDir: task.workspace,
@@ -640,6 +721,22 @@ export async function runPipelineCore({
       actionName: 'parallel',
     });
     if (poolRes.results.some((r) => r.exit_code !== 0)) {
+      const quotaFailed = poolRes.results.filter((r) => r.exit_code === 75);
+      if (quotaFailed.length > 0) {
+        const quotaLabels = quotaFailed.map((r) => r.label);
+        const completedWorkers = poolRes.results.filter((r) => r.exit_code === 0).map((r) => r.label);
+        const stale = await markBlockedSafely({
+          'infra-error': `USAGE_LIMIT_EXCEEDED: ${quotaLabels.join(',')}`,
+        });
+        if (stale) return stale;
+        return {
+          ok: false, stage: 'parallel', blocked_reason: 'USAGE_LIMIT_EXCEEDED',
+          completed_workers: completedWorkers, quota_failed_workers: quotaLabels,
+          exit_code: 75, ...plan, ...poolRes,
+        };
+      }
+      const stale = await markBlockedSafely();
+      if (stale) return stale;
       return { ok: false, stage: 'parallel', exit_code: 1, ...plan, ...poolRes };
     }
   }
@@ -664,8 +761,8 @@ export async function runPipelineCore({
     if (clean) break;
 
     const normalize = (text) => String(text ?? '').trim().replace(/\x1b\[[0-9;]*m/g, '').replace(/\b\d+(?:\.\d+)?\s*(?:ms|seconds?)\b/gi, '<time>');
-    const failures = (verifyRes.steps || []).filter((step) => step.exit_code && !step.aborted)
-      .map((step) => [step.stage, step.command, step.exit_code, normalize(step.diagnostic)]);
+    const failedSteps = (verifyRes.steps || []).filter((step) => step.exit_code && !step.aborted);
+    const failures = failedSteps.map((step) => [step.stage, step.command, step.exit_code, normalize(step.diagnostic)]);
     const fingerprint = createHash('sha256').update(JSON.stringify([
       precheck.blocking_issues?.map((issue) => [issue.code, issue.file, normalize(issue.message)]),
       inspectData.scope_violations,
@@ -673,12 +770,26 @@ export async function runPipelineCore({
       verifyRes.exit_code, verifyRes.code, normalize(verifyRes.message), failures,
     ])).digest('hex');
 
-    if (!autoFix || fixRounds >= maxFixRounds || fingerprint === lastFingerprint) {
-      if (autoFix) updateTaskStatus({ task: task.task_id, phase: 'BLOCKED', fingerprint });
+    let nonFixableReason = '';
+    if (verifyRes.code === 'NO_VERIFY_PLAN') {
+      nonFixableReason = 'NO_VERIFY_PLAN';
+    } else if (failedSteps.length > 0 && failedSteps.every((step) => /ENOENT/i.test(String(step.diagnostic || ''))) &&
+        !(precheck.blocking_issues || []).length && !(inspectData.scope_violations || []).length) {
+      nonFixableReason = 'MISSING_TOOLCHAIN';
+    } else if ((inspectData.scope_violations || []).length > 10) {
+      nonFixableReason = 'BULK_OUT_OF_SCOPE';
+    }
+
+    if (!autoFix || fixRounds >= maxFixRounds || fingerprint === lastFingerprint || nonFixableReason) {
+      if (autoFix || nonFixableReason) {
+        const stale = await markBlockedSafely({ fingerprint });
+        if (stale) return stale;
+      }
       return {
         ok: false,
         stage: 'verify_circuit_break',
-        circuit_broken: fingerprint === lastFingerprint,
+        circuit_broken: fingerprint === lastFingerprint || Boolean(nonFixableReason),
+        blocked_reason: nonFixableReason,
         error_fingerprint: fingerprint,
         fix_rounds: fixRounds,
         precheck,
@@ -688,7 +799,7 @@ export async function runPipelineCore({
     }
     lastFingerprint = fingerprint;
     fixRounds++;
-    beginAttempt();
+    await beginAttempt();
     const fixSpec = path.join(LOGS_DIR, `${task.task_id}-${task.execution_token}-autofix-r${fixRounds}.md`);
     writeUtf8(fixSpec, [
       `# ${task.task_id} 自动修复 R${fixRounds}`, '## Scope',
@@ -707,7 +818,22 @@ export async function runPipelineCore({
       codexHome,
       actionName: 'parallel',
     });
-    if (fixRes.results[0]?.exit_code !== 0) return { ok: false, stage: 'auto_fix_failed', fix_rounds: fixRounds, exit_code: 1 };
+    if (fixRes.results[0]?.exit_code !== 0) {
+      if (fixRes.results[0]?.exit_code === 75) {
+        const stale = await markBlockedSafely({
+          fingerprint,
+          'infra-error': `USAGE_LIMIT_EXCEEDED: F${fixRounds}`,
+        });
+        if (stale) return stale;
+        return {
+          ok: false, stage: 'auto_fix_failed', fix_rounds: fixRounds,
+          blocked_reason: 'USAGE_LIMIT_EXCEEDED', exit_code: 75,
+        };
+      }
+      const stale = await markBlockedSafely({ fingerprint });
+      if (stale) return stale;
+      return { ok: false, stage: 'auto_fix_failed', fix_rounds: fixRounds, exit_code: 1 };
+    }
   }
 
   const current = inspectTaskCore({ task: task.task_id });

@@ -19,9 +19,11 @@ const approved = [
   '可运行证据完整度: 5/5',
 ].join('\n');
 
-async function fixture(context, validation = 'process.exit(0)', scope = 'Alpha.js,Beta.js') {
+async function fixture(context, validation = 'process.exit(0)', scope) {
   const root = makeTempDir('mhk-flow-');
   const workspace = path.join(root, 'workspace');
+  const extension = validation === null ? 'txt' : 'js';
+  const names = ['Alpha', 'Beta'];
   const calls = [];
   const counters = { active: 0, peak: 0, decision: approved, requests: [] };
   const server = http.createServer(async (request, response) => {
@@ -33,15 +35,26 @@ async function fixture(context, validation = 'process.exit(0)', scope = 'Alpha.j
     const title = body.match(/# (Alpha|Beta|Gamma|Delta)\\n/);
     calls.push(judge ? 'judge' : title?.[1] || 'fix');
     counters.peak = Math.max(counters.peak, ++counters.active);
+    if (title?.[1] === 'Alpha') counters.onAlpha?.();
     await new Promise((resolve) => setTimeout(resolve, 50));
     counters.active--;
+    if (counters.failFix && !judge && !title) {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: '模拟自动修复失败' } }));
+      return;
+    }
     if (counters.failAlpha && title?.[1] === 'Alpha') {
       response.writeHead(400, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify({ error: { message: '模拟前置节点失败' } }));
       return;
     }
+    if (counters.quotaBeta && title?.[1] === 'Beta') {
+      response.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0.01' });
+      response.end(JSON.stringify({ error: { message: '模拟额度耗尽' } }));
+      return;
+    }
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const edits = [{ path: `${title?.[1] || 'Alpha'}.js`, content: `// 修改 ${calls.length}\n` }];
+    const edits = [{ path: `${title?.[1] || 'Alpha'}.${extension}`, content: `// 修改 ${calls.length}\n` }];
     response.end(JSON.stringify({ id: 'local', status: 'completed', output: [{ type: 'message', content: [
       { type: 'output_text', text: judge ? counters.decision : `\`\`\`json\n${JSON.stringify({ edits })}\n\`\`\`` },
     ] }] }));
@@ -61,14 +74,18 @@ async function fixture(context, validation = 'process.exit(0)', scope = 'Alpha.j
     writeFile(path.join(env.CODEX_HOME, 'agents', `${agent}.toml`), `model = "auto/gpt-6.2-sol"\ndeveloper_instructions = "角色正文 ${agent}"\n`);
   }
   const checks = path.join(root, 'checks');
-  writeFile(path.join(workspace, '.gempie-verify.json'), JSON.stringify({ serial: [{
-    name: 'check', cmd: process.execPath,
-    args: ['-e', `const fs=require('fs'),log=${JSON.stringify(checks)};fs.appendFileSync(log,'x');${validation}`],
-  }] }));
-  const specs = ['Alpha', 'Beta'].map((name) => {
+  if (validation !== null) {
+    const serial = typeof validation === 'function' ? validation(root) : [{
+      name: 'check', cmd: process.execPath,
+      args: ['-e', `const fs=require('fs'),log=${JSON.stringify(checks)};fs.appendFileSync(log,'x');${validation}`],
+    }];
+    writeFile(path.join(workspace, '.gempie-verify.json'), JSON.stringify({ serial }));
+  }
+  scope ??= names.map(name => `${name}.${extension}`).join(',');
+  const specs = names.map((name) => {
     const spec = path.join(root, `${name}.md`);
-    writeFile(path.join(workspace, `${name}.js`), '// initial\n');
-    writeFile(spec, `# ${name}\n## Scope\n- \`${name}.js\`\n`);
+    writeFile(path.join(workspace, `${name}.${extension}`), '// initial\n');
+    writeFile(spec, `# ${name}\n## Scope\n- \`${name}.${extension}\`\n`);
     return spec;
   });
   const dag = path.join(root, 'dag.json');
@@ -86,7 +103,7 @@ async function fixture(context, validation = 'process.exit(0)', scope = 'Alpha.j
     return data;
   };
   const state = () => JSON.parse(fs.readFileSync(init.state_path));
-  return { root, workspace, calls, checks, dag, specs, run, state, counters };
+  return { root, workspace, calls, checks, dag, specs, run, state, counters, env };
 }
 
 test('混合范围的完整评审同时使用前后端角色，两个报告均参与验收', async (context) => {
@@ -257,13 +274,66 @@ test('重复诊断在一次修复后熔断，任务进入阻塞阶段', async (c
   assert.equal(state().phase, 'BLOCKED');
 });
 
+test('缺少验证计划时跳过自动修复并以 NO_VERIFY_PLAN 阻塞', async (context) => {
+  const { run, dag, calls, state } = await fixture(context, null);
+  const result = await run('pipeline', '--dag', dag);
+  assert.equal(result.ok, false);
+  assert.equal(result.blocked_reason, 'NO_VERIFY_PLAN', JSON.stringify(result));
+  assert.deepEqual(calls, ['Alpha', 'Beta']);
+  assert.equal(state().phase, 'BLOCKED');
+});
+
+test('全部验证工具缺失且无其他阻塞问题时跳过自动修复并以 MISSING_TOOLCHAIN 阻塞', async (context) => {
+  const { run, dag, calls, state } = await fixture(context, root => ['lint', 'test'].map(name => ({
+    name, cmd: path.join(root, `missing-${name}.exe`), args: [],
+  })));
+  const result = await run('pipeline', '--dag', dag);
+  assert.equal(result.ok, false);
+  assert.equal(result.blocked_reason, 'MISSING_TOOLCHAIN', JSON.stringify(result));
+  assert.deepEqual(calls, ['Alpha', 'Beta']);
+  assert.equal(state().phase, 'BLOCKED');
+});
+
+test('自动修复非零退出时返回 auto_fix_failed 并将任务落盘为 BLOCKED', async (context) => {
+  const { run, dag, calls, counters, state } = await fixture(context, "console.error('待修复错误');process.exit(1)");
+  counters.failFix = true;
+  const result = await run('pipeline', '--dag', dag);
+  assert.equal(result.ok, false);
+  assert.equal(result.stage, 'auto_fix_failed', JSON.stringify(result));
+  assert.deepEqual(calls, ['Alpha', 'Beta', 'fix']);
+  assert.equal(state().phase, 'BLOCKED');
+});
+
+test('并行施工节点非零退出时返回 parallel 并将任务落盘为 BLOCKED', async (context) => {
+  const { run, dag, calls, counters, checks, state } = await fixture(context);
+  counters.failAlpha = true;
+  const result = await run('pipeline', '--dag', dag);
+  assert.equal(result.ok, false);
+  assert.equal(result.stage, 'parallel', JSON.stringify(result));
+  assert.deepEqual(calls, ['Alpha']);
+  assert.equal(fs.existsSync(checks), false);
+  assert.equal(state().phase, 'BLOCKED');
+});
+
+test('越界文件达到十一份时跳过自动修复并以 BULK_OUT_OF_SCOPE 阻塞', async (context) => {
+  const { workspace, run, dag, calls, state } = await fixture(context);
+  for (let index = 0; index < 11; index++) {
+    writeFile(path.join(workspace, `outside-${index}.js`), '// out of scope\n');
+  }
+  const result = await run('pipeline', '--dag', dag);
+  assert.equal(result.ok, false);
+  assert.equal(result.blocked_reason, 'BULK_OUT_OF_SCOPE', JSON.stringify(result));
+  assert.deepEqual(calls, ['Alpha', 'Beta']);
+  assert.equal(state().phase, 'BLOCKED');
+});
+
 test('并发窗口保留唤醒名额，排队读锁完整释放', async () => {
   const limiter = new AimdConcurrencyLimiter(2);
   await Promise.all(Array.from({ length: 12 }, () => limiter.run(() => new Promise((done) => setTimeout(done, 10)))));
   assert.equal(limiter.peakInFlight, 2);
   const table = new PathLeaseTable();
   const release = await table.acquire(['src/a.js'], 'write');
-  const queued = table.acquire(['src/*.js'], 'read');
+  const queued = table.acquire(['src/a.js'], 'read');
   assert.equal(table.waiters.length, 1);
   release();
   (await queued)();
@@ -289,4 +359,108 @@ test('多文件补丁在预检冲突或提交中断时保留所有原件', (cont
   assert.deepEqual(fs.readdirSync(root).sort(), ['first.js', 'second.js']);
   for (const edit of edits) assert.equal(fs.readFileSync(path.join(root, edit.path), 'utf8'), 'original');
   assert.deepEqual(applyStructuredEdits(root, edits, ['*.js']), ['first.js', 'second.js']);
+});
+
+test('并行切片额度耗尽时保留已完成节点并以 USAGE_LIMIT_EXCEEDED 阻塞', async (context) => {
+  const { run, dag, specs, counters, state } = await fixture(context);
+  writeFile(dag, JSON.stringify({ nodes: [
+    { id: 'Alpha', spec: specs[0], deps: [] },
+    { id: 'Beta', spec: specs[1], deps: [] },
+  ] }));
+  counters.quotaBeta = true;
+  const result = await run('pipeline', '--dag', dag);
+  assert.equal(result.ok, false);
+  assert.equal(result.stage, 'parallel', JSON.stringify(result));
+  assert.equal(result.blocked_reason, 'USAGE_LIMIT_EXCEEDED', JSON.stringify(result));
+  assert.equal(result.exit_code, 75);
+  assert.ok(result.completed_workers.includes('W1'));
+  assert.ok(result.quota_failed_workers.includes('W2'));
+  const blocked = state();
+  assert.equal(blocked.phase, 'BLOCKED');
+  assert.equal(blocked.infra_failures, 1);
+  assert.match(blocked.last_infra_error, /USAGE_LIMIT_EXCEEDED/);
+});
+
+test('并行执行期间切换轮次后，旧轮次的 429 响应无法阻塞新轮次', async (context) => {
+  const { run, dag, specs, counters, state, env, calls } = await fixture(context);
+  writeFile(dag, JSON.stringify({ nodes: [
+    { id: 'Alpha', spec: specs[0], deps: [] },
+    { id: 'Beta', spec: specs[1], deps: [] },
+  ] }));
+  counters.quotaBeta = true;
+  let previous, current, status;
+  counters.onAlpha = () => {
+    previous = state();
+    status = runNode(path.join(KIT_ROOT, 'scripts/handoff.mjs'), [
+      'status', '--task', previous.task_id, '--phase', 'EXEC', '--inc-attempt',
+    ], { env });
+    current = state();
+  };
+
+  const result = await run('pipeline', '--dag', dag);
+  assert.ok(calls.includes('Beta'));
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(current.attempt, previous.attempt + 1);
+  assert.ok(current.execution_token);
+  assert.notEqual(current.execution_token, previous.execution_token);
+  assert.equal(result.code, 'STALE_TASK_ATTEMPT', JSON.stringify(result));
+  assert.equal(result.exit_code, 2);
+  const latest = state();
+  assert.equal(latest.phase, 'EXEC');
+  assert.equal(latest.execution_token, current.execution_token);
+  assert.equal(latest.infra_failures, current.infra_failures);
+});
+
+test('阻塞预检通过后、加锁前切换轮次，流水线捕获锁内令牌冲突', async (context) => {
+  const { state, env } = await fixture(context);
+  const taskId = state().task_id;
+  const child = runNode('--input-type=module', ['-', taskId], { env, input: `
+    import fs from 'node:fs';
+    import net from 'node:net';
+    import path from 'node:path';
+    import { execFileSync } from 'node:child_process';
+    import { runPipelineCore } from './scripts/dag-scheduler.mjs';
+    import { getHarnessPaths, resolveKernelLockEndpoint, resolveTaskCore } from './scripts/harness-lib.mjs';
+
+    const id = process.argv[2];
+    const advance = () => execFileSync(process.execPath, [
+      'scripts/handoff.mjs', 'status', '--task', id, '--phase', 'EXEC', '--inc-attempt',
+    ]);
+    advance();
+    const { task } = resolveTaskCore({ task: id });
+    const readState = () => JSON.parse(fs.readFileSync(task.state_path));
+    fs.writeFileSync(task.state_path, JSON.stringify({ ...readState(), infra_failures: 0 }));
+    const endpoint = resolveKernelLockEndpoint(path.join(getHarnessPaths().LOGS_DIR, id + '.state.lock'));
+    let current;
+    const result = await runPipelineCore({
+      task, tier: 'L0', concurrencyCfg: { max_concurrent: 1 },
+      runVerifyFn() {
+        // 在状态锁绑定前同步推进轮次，避免依赖进程调度时序。
+        const listen = net.Server.prototype.listen;
+        net.Server.prototype.listen = function (...args) {
+          if (args[0]?.path === endpoint) {
+            net.Server.prototype.listen = listen;
+            advance();
+            current = readState();
+          }
+          return listen.apply(this, args);
+        };
+        return { exit_code: 1, code: 'NO_VERIFY_PLAN' };
+      },
+    });
+    console.log(JSON.stringify({ result, previous: task.execution_token, current }));
+  ` });
+  assert.equal(child.status, 0, child.stderr);
+  const { result, previous, current } = JSON.parse(child.stdout);
+  assert.ok(current, '应在尝试获取状态锁时推进轮次');
+  assert.ok(current.execution_token);
+  assert.notEqual(current.execution_token, previous);
+  assert.equal(current.phase, 'EXEC');
+  assert.equal(current.infra_failures, 0);
+  assert.equal(result.code, 'STALE_TASK_ATTEMPT');
+  assert.equal(result.exit_code, 2);
+  const latest = state();
+  assert.equal(latest.execution_token, current.execution_token);
+  assert.equal(latest.phase, 'EXEC');
+  assert.equal(latest.infra_failures, 0);
 });

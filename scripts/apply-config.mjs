@@ -171,6 +171,13 @@ export async function cleanupLegacyClaudeArtifacts(homeDir = HOME, managedAgentN
   if (!(await fsp.lstat(settingsPath).catch(() => null))?.isFile()) return;
   let settings;
   try { settings = JSON.parse(await readUtf8(settingsPath)); } catch { return; }
+  const cleaned = cleanedClaudeSettings(settings);
+  if (cleaned === undefined) return;
+  await backup('settings.json');
+  await writeUtf8IfChanged(settingsPath, cleaned);
+}
+
+function cleanedClaudeSettings(settings) {
   const hooks = settings?.hooks;
   if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return;
   let changed = false;
@@ -194,11 +201,9 @@ export async function cleanupLegacyClaudeArtifacts(homeDir = HOME, managedAgentN
     changed = true;
     if (!kept.length) delete hooks[ev]; else hooks[ev] = kept;
   }
-  if (changed) {
-    if (!Object.keys(hooks).length) delete settings.hooks;
-    await backup('settings.json');
-    await writeUtf8IfChanged(settingsPath, JSON.stringify(settings, null, 2) + '\n');
-  }
+  if (!changed) return;
+  if (!Object.keys(hooks).length) delete settings.hooks;
+  return JSON.stringify(settings, null, 2) + '\n';
 }
 
 async function replaceDirectory(source, target) {
@@ -271,6 +276,7 @@ function snapshotTargets(magpieDir) {
 
 const snapshotRoot = path.join(CONTROL_ROOT, 'backups', 'initial-snapshot');
 const deploymentRecord = path.join(snapshotRoot, 'deployed.json');
+const restoredRecord = path.join(snapshotRoot, 'restored.json');
 const statOptional = async (file) => fsp.lstat(file).catch((error) => {
   if (error.code === 'ENOENT') return null;
   throw error;
@@ -304,6 +310,7 @@ async function recordDeployment(magpieDir, withDailySidecar) {
     record[item.id] = await currentDigest(item.src);
   }
   await atomicWrite(deploymentRecord, JSON.stringify(record, null, 2));
+  await fsp.rm(restoredRecord, { force: true });
 }
 
 function isStrictChild(root, file) {
@@ -544,6 +551,17 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
   const hooksPath = path.join(HOME, '.gemini', 'config', 'hooks.json');
   await readGeminiHooks(hooksPath);
   const snapshotDir = await runBackup(magpieExe, magpieDir);
+  if (!await statOptional(deploymentRecord) && await statOptional(restoredRecord)) {
+    let prevRestored = null;
+    try { prevRestored = JSON.parse(await readUtf8(restoredRecord)); } catch {}
+    const prevManagedSidecar = prevRestored && typeof prevRestored === 'object' && 'status' in prevRestored
+      ? Boolean(prevRestored.managed_sidecar)
+      : Boolean(prevRestored && typeof prevRestored === 'object' && Object.hasOwn(prevRestored, 'gemini-sidecar-daily-reform'));
+    await atomicWrite(restoredRecord, JSON.stringify({
+      status: 'deploying',
+      managed_sidecar: Boolean(prevManagedSidecar || options.withDailySidecar),
+    }, null, 2));
+  }
   const codexConfigPath = path.join(HOME, '.codex', 'config.toml');
   await Promise.all([
     ...CONTROL_HOOKS.map((name) => copyFileIfChanged(path.join(KIT_ROOT, 'assets', 'hooks', name), path.join(CONTROL_ROOT, 'hooks', name))),
@@ -766,12 +784,24 @@ export function validateDailySidecarGrants(sidecarObj) {
 async function runRestore(magpieExe, magpieDir) {
   const validated = await validateSnapshot(magpieDir);
   const deployed = await statOptional(deploymentRecord) ? JSON.parse(await readUtf8(deploymentRecord)) : null;
+  let restored = null;
+  if (!deployed && await statOptional(restoredRecord)) {
+    restored = JSON.parse(await readUtf8(restoredRecord));
+    const isRestoredSkip = restored?.status === 'restored' || (restored && typeof restored === 'object' && !('status' in restored));
+    if (isRestoredSkip) {
+      console.log('[Restore] 当前部署已还原，跳过重复操作');
+      return;
+    }
+  }
   const items = [];
   const conflicts = [];
   for (const item of validated) {
     if (deployed && !Object.hasOwn(deployed, item.id)) {
       if (item.id === 'gemini-sidecar-daily-reform') continue;
       throw new Error(`部署记录缺少 ${item.id}`);
+    }
+    if (!deployed && restored?.status === 'deploying' && item.id === 'gemini-sidecar-daily-reform' && !restored.managed_sidecar) {
+      continue;
     }
     if (deployed) {
       const digest = await currentDigest(item.src);
@@ -780,16 +810,33 @@ async function runRestore(magpieExe, magpieDir) {
     }
     items.push(item);
   }
-  if (conflicts.length) throw new Error(`以下受管项在部署后发生变化，请先保留并合并修改，再恢复部署版本后重试\n${conflicts.join('\n')}`);
   const claudeDir = path.join(snapshotRoot, 'claude-managed');
   if (await statOptional(claudeDir)) {
     const files = ['settings.json', 'rules/harness-redlines.md', ...SKILL_NAMES.map((name) => `skills/${name}`),
       ...fs.readdirSync(path.join(KIT_ROOT, 'assets', 'subagents')).filter((name) => name.endsWith('.md')).map((name) => `agents/${name}`)];
     for (const file of files) {
-      const backupEntry = await statOptional(path.join(claudeDir, file));
-      if (backupEntry) items.push({ src: path.join(HOME, '.claude', file), type: backupEntry.isDirectory() ? 'dir' : 'file', existed: true, backupRel: `claude-managed/${file}` });
+      const backup = path.join(claudeDir, file);
+      const backupEntry = await statOptional(backup);
+      if (!backupEntry) continue;
+      const src = path.join(HOME, '.claude', file);
+      const digest = await currentDigest(src);
+      if (digest === await fingerprint(backup, backupEntry)) continue;
+      if (file === 'settings.json') {
+        let backupSettings;
+        try {
+          backupSettings = JSON.parse(await readUtf8(backup));
+        } catch (error) {
+          throw new Error(`备份校验失败 ${backup}`, { cause: error });
+        }
+        const cleaned = cleanedClaudeSettings(backupSettings);
+        if (digest && (cleaned === undefined || digest !== sha256(cleaned))) conflicts.push(src);
+      } else if (digest && !backupEntry.isDirectory()) {
+        conflicts.push(src);
+      }
+      items.push({ src, type: backupEntry.isDirectory() ? 'dir' : 'file', existed: true, backupRel: `claude-managed/${file}` });
     }
   }
+  if (conflicts.length) throw new Error(`以下受管项在部署后发生变化，请先保留并合并修改，再恢复部署版本后重试\n${conflicts.join('\n')}`);
   const staged = [];
   const transaction = randomUUID();
   try {
@@ -825,7 +872,18 @@ async function runRestore(magpieExe, magpieDir) {
     throw error;
   }
   for (const change of staged) if (change.current) await removePathIfPresent(change.previous);
-  await removePathIfPresent(deploymentRecord);
+  if (deployed) {
+    await atomicWrite(restoredRecord, JSON.stringify({
+      status: 'restored',
+      managed_sidecar: Object.hasOwn(deployed, 'gemini-sidecar-daily-reform'),
+    }, null, 2));
+    await removePathIfPresent(deploymentRecord);
+  } else if (restored?.status === 'deploying') {
+    await atomicWrite(restoredRecord, JSON.stringify({
+      status: 'restored',
+      managed_sidecar: Boolean(restored.managed_sidecar),
+    }, null, 2));
+  }
   console.log('[Restore] 已还原快照中的受管项');
 }
 

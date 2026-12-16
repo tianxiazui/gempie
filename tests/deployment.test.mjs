@@ -119,6 +119,35 @@ test('共享配置被编辑后还原在替换前中止，未启用的巡检配�
   writeFile(hooks, original);
   success('restore');
   assert.equal(fs.readFileSync(sidecar, 'utf8'), 'user');
+  success('restore');
+  assert.equal(fs.readFileSync(sidecar, 'utf8'), 'user');
+  success('deploy');
+  success('restore');
+  assert.equal(fs.existsSync(hooks), false);
+});
+
+test('Claude 清理后新增的个人配置阻止整批还原，重复部署不重置冲突基线', (context) => {
+  const { file, run, success } = installation(context);
+  const settings = file('.claude', 'settings.json');
+  const original = JSON.stringify({
+    theme: 'light',
+    hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "/home/user/.gempie/hooks/session-start.js"' }] }] },
+  });
+  writeFile(settings, original);
+  success('deploy');
+  const cleaned = fs.readFileSync(settings, 'utf8');
+  assert.deepEqual(JSON.parse(cleaned), { theme: 'light' });
+  const edited = JSON.stringify({ theme: 'dark' });
+  writeFile(settings, edited);
+  success('deploy');
+  const result = run('restore');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /部署后发生变化[\s\S]*settings\.json/);
+  assert.equal(fs.readFileSync(settings, 'utf8'), edited);
+  assert.ok(fs.existsSync(file('control dir', 'scripts', 'codex-worker.mjs')));
+  writeFile(settings, cleaned);
+  success('restore');
+  assert.equal(fs.readFileSync(settings, 'utf8'), original);
 });
 
 test('旧快照缺少代理目录时保留已恢复的技能和用户代理', (context) => {
@@ -307,4 +336,46 @@ test('部署阶段在无 rg 时告警降级仍成功完成配置部署与还原'
   assert.match(deployRes.stdout, /未能自动获取 ripgrep/);
   assert.equal(fs.existsSync(file('control dir', 'scripts', 'codex-worker.mjs')), true);
   success('restore');
+});
+
+test('已还原状态下二次部署中途失败后再还原仍回滚受管文件并保留用户巡检配置', (context) => {
+  const { file, run, success } = installation(context);
+  success('deploy');
+  success('restore');
+  const sidecar = file('.gemini', 'config', 'sidecars', 'harness-daily-reform', 'sidecar.json');
+  writeFile(sidecar, 'user-custom-sidecar');
+
+  writeFile(file('library'), 'process.exit(9)');
+  const failedDeploy = run('deploy');
+  assert.notEqual(failedDeploy.status, 0);
+  assert.equal(fs.existsSync(file('control dir', 'scripts', 'codex-worker.mjs')), true);
+
+  writeFile(file('library'), 'process.exit(0)');
+  success('restore');
+  assert.equal(fs.readFileSync(sidecar, 'utf8'), 'user-custom-sidecar');
+  assert.equal(fs.existsSync(file('control dir', 'scripts', 'codex-worker.mjs')), false);
+
+  success('restore');
+  assert.equal(fs.readFileSync(sidecar, 'utf8'), 'user-custom-sidecar');
+});
+
+test('Claude 清理后删除的 settings.json 可正常恢复，损坏备份抛出统一校验错误', (context) => {
+  const { file, run, success, snapshot } = installation(context);
+  const settings = file('.claude', 'settings.json');
+  const originalSettings = JSON.stringify({
+    theme: 'light',
+    hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "/home/user/.gempie/hooks/session-start.js"' }] }] },
+  });
+  writeFile(settings, originalSettings);
+  success('deploy');
+
+  fs.rmSync(settings, { force: true });
+  success('restore');
+  assert.equal(fs.readFileSync(settings, 'utf8'), originalSettings);
+
+  success('deploy');
+  writeFile(snapshot('claude-managed', 'settings.json'), '{bad-json');
+  const corrupted = run('restore');
+  assert.notEqual(corrupted.status, 0);
+  assert.match(corrupted.stderr, /备份校验失败/);
 });
