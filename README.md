@@ -1,3 +1,5 @@
+# Gempie — 基于 Magpie、Antigravity 与 Codex 的本地多智能体 AI 编程框架
+
 <div align="center">
 
 ### 守护全世界最好的Gemini猫猫
@@ -6,7 +8,6 @@
 
 </div>
 
-# Gempie — 基于 Magpie、Antigravity 与 Codex 的本地多智能体 AI 编程框架
 
 Gempie 采用「开发文件夹 + 本机操控文件夹」双层分离架构，将全局精简指令与机械护栏、原生 Codex 并发编排、确定性验证门禁、异构模型独立裁判与跨端记忆进化落地于本机用户目录与 `Magpie` 控制面，不向任何业务代码仓库提交或残留临时文件（Zero-Git 侵入）。
 
