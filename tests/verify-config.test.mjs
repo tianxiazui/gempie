@@ -20,10 +20,10 @@ function verificationFixture(context) {
       if (file.isFile()) fs.copyFileSync(path.join(directory, file.name), path.join(target, file.name));
     }
   }
-  fs.copyFileSync(path.join(KIT_ROOT, 'assets', 'skills', 'verify-gate', 'scripts', 'run-verify.mjs'), path.join(scripts, 'run-verify.mjs'));
+  fs.copyFileSync(path.join(KIT_ROOT, 'scripts', 'run-verify.mjs'), path.join(scripts, 'run-verify.mjs'));
   writeFile(path.join(control, 'backups', 'initial-snapshot', 'manifest.json'), '{}');
   for (const dir of [gemini, codex]) {
-    for (const skill of ['verify-gate', 'rubric-judge', 'harness-auto', 'postmortem', 'doc-garden']) {
+    for (const skill of ['harness-auto', 'postmortem', 'doc-garden']) {
       writeFile(path.join(dir, 'skills', skill, 'SKILL.md'), skill);
     }
   }

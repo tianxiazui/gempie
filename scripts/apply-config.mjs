@@ -28,9 +28,10 @@ const __dirname = path.dirname(__filename);
 const KIT_ROOT = path.resolve(__dirname, '..');
 const HOME = path.resolve(process.env.USERPROFILE || os.homedir());
 const CONTROL_ROOT = path.resolve(process.env.GEMPIE_HOME?.trim() || path.join(HOME, '.gempie'));
-const DAILY_REFORM_SIDECAR = path.join('sidecars', 'harness-daily-reform', 'sidecar.json');
+const LEGACY_DAILY_REFORM_SIDECAR = path.join('sidecars', 'harness-daily-reform', 'sidecar.json');
+const LEGACY_DAILY_REFORM_SIDECAR_ID = 'gemini-sidecar-daily-reform';
 const SNAPSHOT_COPY_OPTIONS = { recursive: true, force: true, verbatimSymlinks: true };
-const CONTROL_SCRIPTS = ['harness-lib.mjs', 'handoff.mjs', 'worker-runtime.mjs', 'dag-scheduler.mjs', 'codex-worker.mjs', 'pre-judge-check.mjs', 'audit-digest.mjs'];
+const CONTROL_SCRIPTS = ['harness-lib.mjs', 'handoff.mjs', 'worker-runtime.mjs', 'dag-scheduler.mjs', 'codex-worker.mjs', 'pre-judge-check.mjs', 'audit-digest.mjs', 'run-verify.mjs'];
 const RETIRED_SCRIPTS = ['hygiene-pack.mjs', 'run-verify.ps1', 'verify.mjs'];
 const RETIRED_SUBAGENTS = [
   'system-architect', 'auto-fixer', 'backend-dev', 'frontend-dev',
@@ -44,11 +45,13 @@ const OPTIONAL_NEW_SUBAGENT_IDS = new Set(OPTIONAL_NEW_SUBAGENTS.flatMap((name) 
 ]));
 const CONTROL_HOOKS = ['session-start.js', 'before-tool-guard.js'];
 const MAGPIE_OPTIONS = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, windowsHide: true };
-const SKILL_NAMES = ['verify-gate', 'rubric-judge', 'harness-auto', 'postmortem', 'doc-garden'];
+const SKILL_NAMES = ['harness-auto', 'postmortem', 'doc-garden'];
+const RETIRED_SKILLS = ['verify-gate', 'rubric-judge'];
+const ALL_SKILL_NAMES = [...SKILL_NAMES, ...RETIRED_SKILLS];
 
 function parseArgs(argv) {
   if (argv.slice(2).filter((arg) => /^--mode(?:=|$)/.test(arg)).length > 1) throw new Error('禁止重复指定 --mode');
-  const args = { mode: 'deploy', force: false, withDailySidecar: false, skipRg: false };
+  const args = { mode: 'deploy', force: false, skipRg: false };
   for (let i = 2; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--mode') {
@@ -60,7 +63,6 @@ function parseArgs(argv) {
       if (!val) throw new Error('--mode= 不能为空，仅支持 backup | deploy | restore');
       args.mode = val;
     } else if (token === '--force') args.force = true;
-    else if (token === '--with-daily-sidecar') args.withDailySidecar = true;
     else if (token === '--skip-rg') args.skipRg = true;
     else throw new Error(`未知参数: ${token}，仅支持 --mode backup|deploy|restore、--force、--with-daily-sidecar、--skip-rg`);
   }
@@ -121,20 +123,6 @@ export async function copyFileIfChanged(src, dest) {
   await ensureDir(path.dirname(dest));
   await fsp.writeFile(dest, source);
   return true;
-}
-
-export function buildDailyReformSidecar(options = {}) {
-  const { kitRoot = KIT_ROOT } = options;
-  return renderDailyReformSidecar(fs.readFileSync(path.join(path.resolve(kitRoot), 'assets', DAILY_REFORM_SIDECAR), 'utf8'), options);
-}
-
-function renderDailyReformSidecar(raw, { kitRoot = KIT_ROOT, controlRoot = CONTROL_ROOT, homeDir = HOME, brainDir = path.join(homeDir, '.gemini', 'antigravity', 'brain') } = {}) {
-  const paths = { CONTROL_ROOT: path.resolve(controlRoot), BRAIN_DIR: path.resolve(brainDir), KIT_ROOT: path.resolve(kitRoot) };
-  const sidecar = JSON.parse(raw);
-  const render = (v) => v.replaceAll('\\', path.sep).replace(/\{\{(CONTROL_ROOT|BRAIN_DIR|KIT_ROOT)\}\}/g, (_, k) => paths[k]);
-  sidecar.args = sidecar.args.map(render);
-  sidecar.agent_permissions.access_grants = sidecar.agent_permissions.access_grants.map(render);
-  return sidecar;
 }
 
 export async function cleanupLegacyClaudeArtifacts(homeDir = HOME, managedAgentNames = [], backupDir) {
@@ -260,7 +248,6 @@ function snapshotTargets(magpieDir) {
     { id: 'gemini-md', type: 'file', src: path.join(HOME, '.gemini', 'config', 'GEMINI.md'), backupRel: 'gemini/GEMINI.md' },
     { id: 'gemini-hooks', type: 'file', src: path.join(HOME, '.gemini', 'config', 'hooks.json'), backupRel: 'gemini/hooks.json' },
     { id: 'gemini-skills-dir', type: 'dir', src: path.join(HOME, '.gemini', 'config', 'skills'), backupRel: 'gemini/skills' },
-    { id: 'gemini-sidecar-daily-reform', type: 'file', src: path.join(HOME, '.gemini', 'config', DAILY_REFORM_SIDECAR), backupRel: 'gemini/sidecars/harness-daily-reform/sidecar.json' },
     { id: 'codex-skills-dir', type: 'dir', src: path.join(HOME, '.codex', 'skills'), backupRel: 'codex/skills' },
     { id: 'codex-agents-dir', type: 'dir', src: path.join(HOME, '.codex', 'agents'), backupRel: 'codex/agents' },
     { id: 'codex-agents-md', type: 'file', src: path.join(HOME, '.codex', 'AGENTS.md'), backupRel: 'codex/AGENTS.md' },
@@ -271,16 +258,16 @@ function snapshotTargets(magpieDir) {
   const agents = [...new Set([...activeAgents, ...RETIRED_SUBAGENTS.map((name) => `${name}.md`)])].sort();
   const members = {
     'magpie-library-dir': ['instructions.md', 'instructions/codex.md', 'commands/postmortem.md', 'commands/doc-garden.md',
-      ...agents.map((name) => `subagents/${name}`), ...SKILL_NAMES.map((name) => `skills/${name}`)],
-    'gemini-skills-dir': SKILL_NAMES,
-    'codex-skills-dir': SKILL_NAMES,
+      ...agents.map((name) => `subagents/${name}`), ...ALL_SKILL_NAMES.map((name) => `skills/${name}`)],
+    'gemini-skills-dir': ALL_SKILL_NAMES,
+    'codex-skills-dir': ALL_SKILL_NAMES,
     'codex-agents-dir': agents.flatMap((name) => [name, name.replace(/\.md$/, '.toml')]),
   };
   const managed = targets.flatMap((target) => target.type === 'file' ? [target] : members[target.id].map((name) => ({
-    id: `${target.id}/${name}`, type: SKILL_NAMES.includes(path.basename(name)) ? 'dir' : 'file',
+    id: `${target.id}/${name}`, type: ALL_SKILL_NAMES.includes(path.basename(name)) ? 'dir' : 'file',
     src: path.join(target.src, name), backupRel: `${target.backupRel}/${name}`, parentId: target.id,
   })));
-  for (const name of [...CONTROL_SCRIPTS, ...RETIRED_SCRIPTS, 'run-verify.mjs', ...CONTROL_HOOKS]) {
+  for (const name of [...CONTROL_SCRIPTS, ...RETIRED_SCRIPTS, ...CONTROL_HOOKS]) {
     const rel = `${CONTROL_HOOKS.includes(name) ? 'hooks' : 'scripts'}/${name}`;
     managed.push({ id: rel, type: 'file', src: path.join(CONTROL_ROOT, rel), backupRel: `control/${rel}` });
   }
@@ -312,13 +299,9 @@ async function currentDigest(file) {
   return entry ? fingerprint(file, entry) : null;
 }
 
-async function deploymentDigests(magpieDir, withDailySidecar, previous) {
+async function deploymentDigests(magpieDir) {
   const record = {};
   for (const item of snapshotTargets(magpieDir).managed) {
-    if (item.id === 'gemini-sidecar-daily-reform' && !withDailySidecar) {
-      if (Object.hasOwn(previous, item.id)) record[item.id] = previous[item.id];
-      continue;
-    }
     record[item.id] = await currentDigest(item.src);
   }
   return record;
@@ -414,6 +397,12 @@ async function validateSnapshot(magpieDir, { upgrade = false } = {}) {
       !Array.isArray(manifest.items) || !manifest.items.length) throw new Error('快照版本、目录归属或条目无效');
   const results = isLegacy ? await validateLegacyItems(manifest.items, magpieDir, legacy, managed) : [];
   const expected = new Map(managed.map((target) => [target.id, target]));
+  const legacySidecarTarget = {
+    id: LEGACY_DAILY_REFORM_SIDECAR_ID,
+    type: 'file',
+    src: path.join(HOME, '.gemini', 'config', LEGACY_DAILY_REFORM_SIDECAR),
+    backupRel: 'gemini/sidecars/harness-daily-reform/sidecar.json',
+  };
   if (isLegacy) {
     for (const id of expected.keys()) if (!OPTIONAL_NEW_SUBAGENT_IDS.has(id)) expected.delete(id);
     for (const item of results) if (item.existed) expected.delete(item.id);
@@ -421,7 +410,7 @@ async function validateSnapshot(magpieDir, { upgrade = false } = {}) {
   const items = isLegacy ? (manifest.agentItems ??= []) : manifest.items;
   if (!Array.isArray(items)) throw new Error('快照代理条目无效');
   for (const item of items) {
-    const target = expected.get(item.id);
+    const target = expected.get(item.id) || (item.id === LEGACY_DAILY_REFORM_SIDECAR_ID ? legacySidecarTarget : null);
     if (!target || target.src !== item.src || target.backupRel !== item.backupRel || target.type !== item.type ||
         typeof item.existed !== 'boolean') throw new Error(`快照条目无效 ${item.id}`);
     expected.delete(item.id);
@@ -557,11 +546,9 @@ const buildHookCommand = (rel) => `node "${path.join(CONTROL_ROOT, 'hooks', rel)
 async function deployControlScripts() {
   const scriptsDir = path.join(CONTROL_ROOT, 'scripts');
   await ensureDir(scriptsDir);
-  const runVerifySrc = path.join(KIT_ROOT, 'assets', 'skills', 'verify-gate', 'scripts', 'run-verify.mjs');
   await Promise.all([
     ...CONTROL_SCRIPTS.map((name) => copyFileIfChanged(path.join(KIT_ROOT, 'scripts', name), path.join(scriptsDir, name))),
     ...RETIRED_SCRIPTS.map((name) => removePathIfPresent(path.join(scriptsDir, name))),
-    copyFileIfChanged(runVerifySrc, path.join(scriptsDir, 'run-verify.mjs')),
   ]);
 }
 
@@ -594,20 +581,15 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
   await readGeminiHooks(hooksPath);
   const snapshotDir = await runBackup(magpieExe, magpieDir);
   const deployed = await statOptional(deploymentRecord) ? JSON.parse(await readUtf8(deploymentRecord)) : null;
-  const before = deployed && await deploymentDigests(magpieDir, options.withDailySidecar, deployed);
+  const before = deployed && await deploymentDigests(magpieDir);
   if (!deployed) {
-    const previous = await statOptional(restoredRecord) ? JSON.parse(await readUtf8(restoredRecord)) : null;
-    const pendingSidecar = previous?.status === 'deploying' && previous.managed_sidecar;
-    await atomicWrite(restoredRecord, JSON.stringify({
-      status: 'deploying',
-      managed_sidecar: Boolean(pendingSidecar || options.withDailySidecar),
-    }, null, 2));
+    await atomicWrite(restoredRecord, JSON.stringify({ status: 'deploying' }, null, 2));
   }
   try {
     await applyDeployment(magpieExe, magpieDir, options, snapshotDir);
   } catch (error) {
     if (before) {
-      const partial = await deploymentDigests(magpieDir, options.withDailySidecar, deployed);
+      const partial = await deploymentDigests(magpieDir);
       for (const [id, digest] of Object.entries(partial)) {
         if (digest !== before[id]) deployed[id] = digest;
       }
@@ -615,7 +597,7 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
     }
     throw error;
   }
-  const record = await deploymentDigests(magpieDir, options.withDailySidecar, deployed ?? {});
+  const record = await deploymentDigests(magpieDir);
   await atomicWrite(deploymentRecord, JSON.stringify(record, null, 2));
   await fsp.rm(restoredRecord, { force: true });
   console.log(`[Deploy] 已同步本机操控目录: ${CONTROL_ROOT}`);
@@ -652,7 +634,11 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   const libJson = structuredClone(prevLibJson);
   const retiredManagedCommands = new Set(['postmortem', 'doc-garden']);
   const magpieSubagentsDir = path.join(magpieLibDir, 'subagents');
-  const deploySkills = (skillsRoot) => Promise.all(SKILL_NAMES.map((n) => replaceDirectory(path.join(KIT_ROOT, 'assets', 'skills', n), path.join(skillsRoot, n)))).then((r) => r.some(Boolean));
+  const deploySkills = async (skillsRoot) => {
+    const updated = (await Promise.all(SKILL_NAMES.map((n) => replaceDirectory(path.join(KIT_ROOT, 'assets', 'skills', n), path.join(skillsRoot, n))))).some(Boolean);
+    const removed = (await Promise.all(RETIRED_SKILLS.map((n) => removePathIfPresent(path.join(skillsRoot, n))))).some(Boolean);
+    return updated || removed;
+  };
   const magpieFilesChanged = (await Promise.all([
     writeUtf8IfChanged(path.join(magpieLibDir, 'instructions.md'), globalInstr),
     writeUtf8IfChanged(path.join(magpieLibDir, 'instructions', 'codex.md'), codexInstr),
@@ -671,6 +657,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   });
   libJson.instructions = { ...(libJson.instructions && typeof libJson.instructions === 'object' ? libJson.instructions : {}), agents: ['codex'] };
   const skillMap = new Map((Array.isArray(libJson.skills) ? libJson.skills : []).map((s) => [s.name, s]));
+  for (const rName of RETIRED_SKILLS) skillMap.delete(rName);
   for (const sName of SKILL_NAMES) {
     const prev = skillMap.get(sName) || {};
     skillMap.set(sName, { ...prev, name: sName, agents: Array.from(new Set([...(Array.isArray(prev.agents) ? prev.agents : []).filter((a) => !['claude', 'claude-desktop', 'agy', 'antigravity'].includes(a)), 'codex'])) });
@@ -702,7 +689,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   });
   libJson.env = Array.from(envMap.values());
 
-  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
+  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...ALL_SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
   if (libJson.applied?.claude && typeof libJson.applied.claude === 'object') {
     for (const [secKey, sec] of Object.entries(libJson.applied.claude)) {
       if (Array.isArray(sec)) {
@@ -748,7 +735,6 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   const geminiSkillsReady = deploySkills(path.join(geminiConfigDir, 'skills'));
   await Promise.all([
     geminiSkillsReady,
-    options.withDailySidecar ? readUtf8(path.join(KIT_ROOT, 'assets', DAILY_REFORM_SIDECAR)).then((raw) => writeUtf8IfChanged(path.join(geminiConfigDir, DAILY_REFORM_SIDECAR), JSON.stringify(renderDailyReformSidecar(raw), null, 2))) : Promise.resolve(),
     writeUtf8IfChanged(path.join(geminiConfigDir, 'GEMINI.md'), `${globalInstr.trim()}\n\n${redlinesBody.trim()}\n`),
     deployGeminiHooks(path.join(geminiConfigDir, 'hooks.json')),
     Promise.all(SKILL_NAMES.map(async (name) => {
@@ -756,6 +742,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
       if (entry?.isSymbolicLink()) { await geminiSkillsReady; if (await pathExists(path.join(target, 'SKILL.md'))) return; }
       await replaceDirectory(path.join(KIT_ROOT, 'assets', 'skills', name), target);
     })),
+    ...RETIRED_SKILLS.map((name) => removePathIfPresent(path.join(HOME, '.codex', 'skills', name))),
     cleanupLegacyClaudeArtifacts(HOME, [...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS], path.join(snapshotDir, 'claude-managed')),
   ]);
   if (!options.skipRg && process.env.GEMPIE_SKIP_RG !== '1') {
@@ -834,12 +821,6 @@ export function ensureCodexHooksMatcher(hooksJsonPath, controlRoot = CONTROL_ROO
   return changed;
 }
 
-export function validateDailySidecarGrants(sidecarObj) {
-  const g = sidecarObj?.agent_permissions?.access_grants;
-  return Array.isArray(g) && g.length === 5 && new Set(g).size === 5 && g.every((s) => typeof s === 'string' && /^(command|read_file|write_file)\(.+\)$/.test(s)) &&
-    g.some((s) => s.startsWith('command(')) && g.filter((s) => s.startsWith('read_file(')).length === 3 && g.some((s) => s.startsWith('write_file('));
-}
-
 async function runRestore(magpieExe, magpieDir) {
   const validated = await validateSnapshot(magpieDir);
   const deployed = await statOptional(deploymentRecord) ? JSON.parse(await readUtf8(deploymentRecord)) : null;
@@ -856,10 +837,10 @@ async function runRestore(magpieExe, magpieDir) {
   const conflicts = [];
   for (const item of validated) {
     if (deployed && !Object.hasOwn(deployed, item.id)) {
-      if (item.id === 'gemini-sidecar-daily-reform' || OPTIONAL_NEW_SUBAGENT_IDS.has(item.id)) continue;
+      if (item.id === LEGACY_DAILY_REFORM_SIDECAR_ID || OPTIONAL_NEW_SUBAGENT_IDS.has(item.id)) continue;
       throw new Error(`部署记录缺少 ${item.id}`);
     }
-    if (!deployed && restored?.status === 'deploying' && item.id === 'gemini-sidecar-daily-reform' && !restored.managed_sidecar) {
+    if (!deployed && item.id === LEGACY_DAILY_REFORM_SIDECAR_ID && !restored?.managed_sidecar) {
       continue;
     }
     if (deployed) {
@@ -873,7 +854,7 @@ async function runRestore(magpieExe, magpieDir) {
   if (await statOptional(claudeDir)) {
     const activeAgentFiles = fs.readdirSync(path.join(KIT_ROOT, 'assets', 'subagents')).filter((name) => name.endsWith('.md'));
     const allAgentFiles = [...new Set([...activeAgentFiles, ...RETIRED_SUBAGENTS.map((name) => `${name}.md`)])];
-    const files = ['settings.json', 'rules/harness-redlines.md', ...SKILL_NAMES.map((name) => `skills/${name}`),
+    const files = ['settings.json', 'rules/harness-redlines.md', ...ALL_SKILL_NAMES.map((name) => `skills/${name}`),
       ...allAgentFiles.map((name) => `agents/${name}`)];
     for (const file of files) {
       const backup = path.join(claudeDir, file);
@@ -934,22 +915,16 @@ async function runRestore(magpieExe, magpieDir) {
   }
   for (const change of staged) if (change.current) await removePathIfPresent(change.previous);
   if (deployed) {
-    await atomicWrite(restoredRecord, JSON.stringify({
-      status: 'restored',
-      managed_sidecar: Object.hasOwn(deployed, 'gemini-sidecar-daily-reform'),
-    }, null, 2));
+    await atomicWrite(restoredRecord, JSON.stringify({ status: 'restored' }, null, 2));
     await removePathIfPresent(deploymentRecord);
   } else if (restored?.status === 'deploying') {
-    await atomicWrite(restoredRecord, JSON.stringify({
-      status: 'restored',
-      managed_sidecar: Boolean(restored.managed_sidecar),
-    }, null, 2));
+    await atomicWrite(restoredRecord, JSON.stringify({ status: 'restored' }, null, 2));
   }
   console.log('[Restore] 已还原快照中的受管项');
 }
 
 async function main() {
-  const { mode, force, withDailySidecar, skipRg } = parseArgs(process.argv);
+  const { mode, force, skipRg } = parseArgs(process.argv);
   const magpieExe = findMagpieExe(), magpieDir = getMagpieDataDir(magpieExe);
   if (!magpieExe && mode !== 'backup') throw new Error('未找到 Magpie 同步程序。');
   if (!['backup', 'deploy', 'restore'].includes(mode)) throw new Error(`未知模式: ${mode}`);
@@ -962,7 +937,7 @@ async function main() {
   try {
     await handle.writeFile(String(process.pid));
     if (mode === 'backup') await runBackup(magpieExe, magpieDir);
-    else if (mode === 'deploy') await runDeploy(magpieExe, magpieDir, { force, withDailySidecar, skipRg });
+    else if (mode === 'deploy') await runDeploy(magpieExe, magpieDir, { force, skipRg });
     else await runRestore(magpieExe, magpieDir);
   } finally {
     await handle.close();

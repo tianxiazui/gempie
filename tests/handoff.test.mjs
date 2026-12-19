@@ -9,7 +9,7 @@ import { formatVerifyLogDigest } from '../scripts/harness-lib.mjs';
 import { KIT_ROOT, makeTempDir, rmTempDir, runNode, writeFile } from './helpers/fixture.mjs';
 
 const HANDOFF = path.join(KIT_ROOT, 'scripts', 'handoff.mjs');
-const RUN_VERIFY = path.join(KIT_ROOT, 'assets', 'skills', 'verify-gate', 'scripts', 'run-verify.mjs');
+const RUN_VERIFY = path.join(KIT_ROOT, 'scripts', 'run-verify.mjs');
 
 test('handoff: init -> status(EXEC) -> verify -> judge -> archive 全链路与 diff 多 hunk / baseline 清理', () => {
   const root = makeTempDir('mhk-handoff-');

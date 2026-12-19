@@ -272,7 +272,7 @@ test('部署拒绝并发值 151，迁移日志显示保留的上限值 150', (co
   assert.match(result.stdout, /GEMPIE_MAX_CONCURRENT=150/);
 });
 
-test('隔离部署在同步失败后允许重试，巡检依赖缺失时自检失败，还原保留原配置', (context) => {
+test('隔离部署在同步失败后允许重试，还原保留原配置', (context) => {
   const root = makeTempDir('mhk-deploy-');
   context.after(() => rmTempDir(root));
   const control = path.join(root, '.gempie');
@@ -290,7 +290,7 @@ test('隔离部署在同步失败后允许重试，巡检依赖缺失时自检�
   writeFile(path.join(root, 'save'), 'process.exit(0)');
   const sync = path.join(root, 'library');
   writeFile(sync, 'process.exit(9)');
-  const deploy = () => run('apply-config', '--mode', 'deploy', '--with-daily-sidecar');
+  const deploy = () => run('apply-config', '--mode', 'deploy');
   const failed = deploy();
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /library sync/);
@@ -300,13 +300,10 @@ test('隔离部署在同步失败后允许重试，巡检依赖缺失时自检�
     assert.equal(result.status, 0, result.stderr);
   }
   assert.match(fs.readFileSync(config, 'utf8'), /GEMPIE_MAX_CONCURRENT/);
-  const verify = () => run('verify', '--sidecar-only');
-  assert.equal(verify().status, 0);
   const digest = path.join(control, 'scripts', 'audit-digest.mjs');
   const prepared = runNode(digest, ['--prepare'], { cwd: root, env: { ...env, ANTIGRAVITY_BRAIN_DIR: path.join(root, 'brain') } });
   assert.equal(prepared.status, 0, prepared.stderr);
-  fs.renameSync(digest, `${digest}.absent`);
-  assert.notEqual(verify().status, 0);
+  assert.equal(fs.existsSync(path.join(root, '.gemini', 'config', 'sidecars', 'harness-daily-reform', 'sidecar.json')), false);
   const restored = run('apply-config', '--mode', 'restore');
   assert.equal(restored.status, 0, restored.stderr);
   assert.equal(fs.readFileSync(config, 'utf8'), initial);
@@ -363,20 +360,6 @@ test('首次部署同步失败后还原保留未启用的用户巡检文件', (c
   success('restore');
   assert.equal(fs.readFileSync(sidecar, 'utf8'), 'personal');
   assert.equal(fs.existsSync(file('control dir', 'scripts', 'codex-worker.mjs')), false);
-  success('restore');
-  assert.equal(fs.readFileSync(sidecar, 'utf8'), 'personal');
-});
-
-test('已还原的巡检授权不会延续到下一次默认部署失败后的还原', (context) => {
-  const { file, run, success } = installation(context);
-  const optedIn = run('deploy', '--with-daily-sidecar');
-  assert.equal(optedIn.status, 0, optedIn.stderr);
-  success('restore');
-  const sidecar = file('.gemini', 'config', 'sidecars', 'harness-daily-reform', 'sidecar.json');
-  writeFile(sidecar, 'personal');
-  writeFile(file('library'), 'process.exit(9)');
-  assert.match(run('deploy').stderr, /library sync/);
-  writeFile(file('library'), magpieSyncStub);
   success('restore');
   assert.equal(fs.readFileSync(sidecar, 'utf8'), 'personal');
 });

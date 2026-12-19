@@ -505,7 +505,7 @@ export async function executeWorkerPool({
       const chosenChannel = nodeChannels.get(node.id);
       const effectiveTimeoutSec = timeoutSec !== undefined ? timeoutSec : (Number.isFinite(w.timeout_sec) ? w.timeout_sec : 600);
       const runCliWithChannel = async (useAppServer) => {
-        const prefetch = w.defer_prefetch ? buildScopePrefetchContext(workDir, w.scope_entries) : '';
+        const prefetch = w.defer_prefetch ? buildScopePrefetchContext(workDir, w.scope_entries, { specText: w.spec_text || '' }) : '';
         const input = prefetch ? `${w.prompt_input}\n\n${prefetch}` : w.prompt_input;
         let remoteWsUrl = '';
         if (useAppServer && codexBin?.bin) {
@@ -600,6 +600,7 @@ export async function executeWorkerPool({
         effort: res.effort || w.effective_effort,
         channel: res.channel || chosenChannel,
         exit_code: res.exit_code,
+        has_file_change: Boolean(res.has_file_change),
         duration_ms: res.duration_ms,
         requests: res.telemetry?.requests || 0,
         usage: res.telemetry?.usage || {},
@@ -618,6 +619,7 @@ export async function executeWorkerPool({
         model: w.effective_model,
         effort: res.effort || w.effective_effort,
         exit_code: res.exit_code,
+        has_file_change: Boolean(res.has_file_change),
         duration_ms: res.duration_ms,
         retries_429: res.retries_429 || 0,
         summary_file: w.attempt_summary_file,
@@ -733,9 +735,19 @@ export async function runPipelineCore({
           exit_code: 75, ...plan, ...poolRes,
         };
       }
+      const timedOutWithEdits = poolRes.results
+        .filter((r) => r.exit_code === 124 && r.has_file_change)
+        .map((r) => r.label);
       const stale = await markBlockedSafely();
       if (stale) return stale;
-      return { ok: false, stage: 'parallel', exit_code: 1, ...plan, ...poolRes };
+      return {
+        ok: false, stage: 'parallel', exit_code: 1,
+        ...(timedOutWithEdits.length ? {
+          timed_out_with_edits: timedOutWithEdits,
+          resume_hint: `超时节点 ${timedOutWithEdits.join(',')} 已产生文件变更，请保留工作区改动并执行定向验证/收尾修复，无需整批重跑。`,
+        } : {}),
+        ...plan, ...poolRes,
+      };
     }
   }
 

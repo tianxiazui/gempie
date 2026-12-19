@@ -27,12 +27,12 @@
 - **Magpie / Codex 环境变量**：支持在 `~/.codex/config.toml` 的 `[shell_environment_policy.set]` 或系统环境变量中配置：
   - `GEMPIE_MAX_CONCURRENT`：默认并发上限 `10`（允许范围 `1..150`），优先级：`--max-concurrent` > 进程环境变量 > `config.toml` > 默认 `10`。未显式传入 `--max-concurrent` 时，批次内有 3 个 Luna 节点时最多并发 2 路，有 4 个及以上 Luna 节点时最多并发 3 路。
   - `GEMPIE_CHANNEL`：`auto`（默认：全部原生直连常驻 `codex app-server` 守护进程池，握手注入 Magpie 原生客户端标识，不可用时降级 `codex exec`）、`app-server`、`exec`。
-  - 注：小范围精确读写切片（Scope `≤ 2` 文件且 `≤ 48 KiB`）会在派发 Prompt 中自动内联 `<scope_files>` 原文，减少 `codex.exe` 内部重复读取文件的 Shell 调用。
+  - 注：小范围精确读写切片（Scope `≤ 2` 文件且 `≤ 48 KiB`）会在派发 Prompt 中自动内联 `<scope_files>` 原文；单文件超预算但含 Spec 行号/符号锚点（且 `≤ 1 MiB`）时自动按锚点截取前后各 `120` 行窗口注入，减少 `codex.exe` 内部重复读取文件的 Shell 调用。
 
 ## 思考强度、速度与超时
 
 - 非 Luna 模型的思考强度最低为 `medium`。`--reasoning-effort inherit` 读取 `config.toml` 顶层 `model_reasoning_effort`，`--subagent-effort inherit` 读取 `agents.default_subagent_reasoning_effort`。有效档位为 `medium`、`high`、`xhigh`、`max`、`ultra`，缺失或无效时回退到 `medium`。Luna 模型及其启用的子代理锁定 `max`。
 - Magpie 同步的子代理 `.toml` 仅绑定模型。经 `codex-worker.mjs` 派发时，非 Luna 编码和探查默认 `medium`，裁判默认 `high`（`--fast` 降为 `medium`）。原生 `spawn_agent` 直接调用继承 `config.toml` 的 `agents.default_subagent_reasoning_effort`。
 - 仅 Luna 系列默认使用 `priority`。非 Luna 未指定 `--service-tier` 时沿用 `config.toml` 的默认速率档位。
-- 用户明确要求快速开发、极速、快一点、赶进度或 turbo 时，使用 `--turbo` 启用 `priority`、`parallel` 热会话、`gate --fast --only-failed-dimensions` 和收紧后的看门狗（未传 `--timeout` 时按角色分级超时：`file-searcher` 与 `--fast` 模式 `code-reviewer` 为 `240s`，`fast-coder` 为 `300s`，`dev-worker` 与 L2 `code-reviewer` 为 `600s`；默认静默 `120s` / `75s`、TTFT `60s` / `45s`）。Luna 仍锁定 `max`，非 Luna 仍以 `medium` 为下限。
+- 用户明确要求快速开发、极速、快一点、赶进度或 turbo 时，使用 `--turbo` 启用 `priority`、`parallel` 热会话、`gate --fast --only-failed-dimensions` 和收紧后的看门狗（未传 `--timeout` 时按角色分级超时：`file-searcher` 与 `--fast` 模式 `code-reviewer` 为 `240s`，`fast-coder` 为 `360s`，`dev-worker` 与 L2 `code-reviewer` 为 `600s`；默认静默 `120s` / `75s`、TTFT `60s` / `45s`）。Luna 仍锁定 `max`，非 Luna 仍以 `medium` 为下限。
 - 归档必须具备真实退出码 0 `verify_log`、合格 `*-judge.md` 与 `zero_git_clean`。

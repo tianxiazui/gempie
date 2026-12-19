@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { KIT_ROOT, makeTempDir, rmTempDir, runNode, writeFile } from './helpers/fixture.mjs';
-import { detectVerifyPlan } from '../assets/skills/verify-gate/scripts/run-verify.mjs';
+import { detectVerifyPlan } from '../scripts/run-verify.mjs';
 
-const runner = path.join(KIT_ROOT, 'assets/skills/verify-gate/scripts/run-verify.mjs');
+const runner = path.join(KIT_ROOT, 'scripts', 'run-verify.mjs');
 
 function workspace(context) {
   const root = makeTempDir('gempie-verify-');

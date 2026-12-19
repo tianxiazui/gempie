@@ -371,6 +371,91 @@ export function recordWorkerTelemetry(entry, telemetryPath = '') {
 
 export const SCOPE_PREFETCH_MAX_FILES = 2;
 export const SCOPE_PREFETCH_MAX_BYTES = 48 * 1024;
+const SCOPE_PREFETCH_EXCERPT_MAX_SOURCE_BYTES = 1024 * 1024;
+const SCOPE_PREFETCH_MIN_EXCERPT_BYTES = 1024;
+const SCOPE_PREFETCH_WINDOW_PADDING_LINES = 120;
+
+function extractAnchoredFileExcerpt(content, specText, maxBytes, paddingLines = SCOPE_PREFETCH_WINDOW_PADDING_LINES) {
+  if (!specText || maxBytes < SCOPE_PREFETCH_MIN_EXCERPT_BYTES) return null;
+  const lines = String(content || '').split(/\r?\n/);
+  const totalLines = lines.length;
+  if (!totalLines) return null;
+  const anchors = new Set();
+  for (const m of specText.matchAll(/(?:#L|\bL|:\s*|第\s*)(\d{1,6})(?:\s*[-–~]\s*L?(\d{1,6}))?/g)) {
+    const start = Number(m[1]);
+    const end = m[2] ? Number(m[2]) : start;
+    if (start >= 1 && start <= totalLines) {
+      anchors.add(start);
+      if (end >= start && end <= totalLines) anchors.add(end);
+    }
+  }
+  const stopWords = new Set(['true', 'false', 'null', 'undefined', 'scope', 'file', 'path', 'test', 'json', 'bash', 'node', 'code', 'return', 'const', 'function']);
+  const symbols = [];
+  const seenSym = new Set();
+  for (const m of specText.matchAll(/`([A-Za-z_][A-Za-z0-9_]{3,63})`/g)) {
+    const sym = m[1];
+    const key = sym.toLowerCase();
+    if (stopWords.has(key) || seenSym.has(key)) continue;
+    seenSym.add(key);
+    symbols.push(sym);
+  }
+  let symHits = 0;
+  for (let i = 0; i < totalLines && symHits < 6; i++) {
+    for (const sym of symbols) {
+      if (lines[i].includes(sym)) {
+        anchors.add(i + 1);
+        symHits++;
+        break;
+      }
+    }
+  }
+  if (!anchors.size) return null;
+  const sorted = [...anchors].sort((a, b) => a - b);
+  const windows = [];
+  for (const lineNo of sorted) {
+    const s = Math.max(1, lineNo - paddingLines);
+    const e = Math.min(totalLines, lineNo + paddingLines);
+    const prev = windows[windows.length - 1];
+    if (prev && s <= prev[1] + 1) prev[1] = Math.max(prev[1], e);
+    else windows.push([s, e]);
+  }
+  const chunks = [];
+  const ranges = [];
+  let usedBytes = 0;
+  for (const [s, e] of windows) {
+    const header = ranges.length > 0 ? '\n// ...\n' : '';
+    const body = lines.slice(s - 1, e).map((line, idx) => `${s + idx}: ${line}`).join('\n');
+    const piece = header + body;
+    const pieceBytes = Buffer.byteLength(piece, 'utf8');
+    if (usedBytes + pieceBytes <= maxBytes) {
+      chunks.push(piece);
+      ranges.push(`${s}-${e}`);
+      usedBytes += pieceBytes;
+      continue;
+    }
+    const remain = maxBytes - usedBytes - Buffer.byteLength(header, 'utf8');
+    if (remain >= 256) {
+      const sliced = [];
+      let curBytes = 0;
+      let lastLine = s - 1;
+      for (let ln = s; ln <= e; ln++) {
+        const formatted = `${ln}: ${lines[ln - 1]}\n`;
+        const b = Buffer.byteLength(formatted, 'utf8');
+        if (curBytes + b > remain) break;
+        sliced.push(formatted);
+        curBytes += b;
+        lastLine = ln;
+      }
+      if (sliced.length) {
+        chunks.push(header + sliced.join('').replace(/\n$/, ''));
+        ranges.push(`${s}-${lastLine}`);
+      }
+    }
+    break;
+  }
+  if (!chunks.length) return null;
+  return { content: chunks.join(''), lineRange: `${ranges.join(',')}/${totalLines}` };
+}
 
 function safeResolveInWorkspace(workDir, relPath) {
   const rawRoot = path.resolve(workDir);
@@ -399,6 +484,8 @@ function safeResolveInWorkspace(workDir, relPath) {
 export function buildScopePrefetchContext(workDir, allowedScope = [], {
   maxFiles = SCOPE_PREFETCH_MAX_FILES,
   maxTotalBytes = SCOPE_PREFETCH_MAX_BYTES,
+  specText = '',
+  windowPaddingLines = SCOPE_PREFETCH_WINDOW_PADDING_LINES,
 } = {}) {
   if (!workDir || !Array.isArray(allowedScope) || allowedScope.length === 0) return '';
   const seen = new Set();
@@ -419,7 +506,17 @@ export function buildScopePrefetchContext(workDir, allowedScope = [], {
     const stat = fs.lstatSync(resolved.abs, { throwIfNoEntry: false });
     if (stat && !stat.isFile()) return '';
     if (stat) {
-      if (stat.size > maxTotalBytes - totalBytes) return '';
+      const remaining = maxTotalBytes - totalBytes;
+      if (stat.size > remaining) {
+        if (!specText || remaining < SCOPE_PREFETCH_MIN_EXCERPT_BYTES || stat.size > SCOPE_PREFETCH_EXCERPT_MAX_SOURCE_BYTES) return '';
+        const buf = fs.readFileSync(resolved.abs);
+        if (buf.subarray(0, 8192).includes(0)) return '';
+        const excerpt = extractAnchoredFileExcerpt(buf.toString('utf8'), specText, remaining, windowPaddingLines);
+        if (!excerpt) return '';
+        totalBytes += Buffer.byteLength(excerpt.content, 'utf8');
+        files.push({ rel: resolved.rel, status: 'excerpt', lines: excerpt.lineRange, content: excerpt.content });
+        continue;
+      }
       const buf = fs.readFileSync(resolved.abs);
       if (buf.subarray(0, 8192).includes(0)) return '';
       totalBytes += buf.length;
@@ -431,13 +528,13 @@ export function buildScopePrefetchContext(workDir, allowedScope = [], {
   }
   if (!files.length) return '';
   const blocks = files.map((f) => [
-    `<<<FILE_START path="${f.rel}" status="${f.status}">>>`,
+    `<<<FILE_START path="${f.rel}" status="${f.status}"${f.lines ? ` lines="${f.lines}"` : ''}>>>`,
     f.content,
     '<<<FILE_END>>>',
   ].join('\n'));
   return [
     '<scope_files>',
-    '以下是当前切片 Scope 文件原文（宿主机预取），可直接按内容修改，无需逐个调用 Get-Content 重复读取：',
+    '以下是当前切片 Scope 文件原文或按锚点截取窗口（宿主机预取），可直接按内容修改，无需逐个调用 Get-Content 重复读取：',
     ...blocks,
     '</scope_files>',
   ].join('\n');
@@ -450,7 +547,7 @@ export function resolveWorkerTimeoutSec({ explicitTimeoutSec = undefined, agentN
   }
   const role = normalizeAgentIdentity(agentName);
   if (role === 'file-searcher' || (role === 'code-reviewer' && fastJudge)) return 240;
-  if (role === 'fast-coder') return 300;
+  if (role === 'fast-coder') return 360;
   return 600;
 }
 
@@ -771,6 +868,7 @@ export async function runAppServerWorker(wsUrl, {
   let lastMsg = '';
   let requests = 0;
   let toolCalls = 0;
+  let hasFileChange = false;
   let rateLimitNotified = false;
   const toolStarts = new Map();
   const toolIntervals = [];
@@ -801,6 +899,7 @@ export async function runAppServerWorker(wsUrl, {
         session_id: threadId,
         summary: overrideSummary || lastMsg,
         rate_limit_notified: rateLimitNotified,
+        has_file_change: hasFileChange,
         duration_ms: dur,
         tool_calls: toolCalls,
         effort: enforcedEffort,
@@ -863,6 +962,7 @@ export async function runAppServerWorker(wsUrl, {
         firstTokenSeen = true;
         if (APP_SERVER_TOOL_ITEM_TYPES.has(params.item.type)) {
           toolCalls++;
+          if (params.item.type === 'fileChange') hasFileChange = true;
           const key = params.item.id ?? params.item.type;
           const toolStart = toolStarts.get(key);
           if (toolStart !== undefined) {
@@ -1012,6 +1112,7 @@ export async function runCodexStreaming(codexBin, args, {
     const usage = addUsage({});
     let requests = 0;
     let toolCalls = 0;
+    let hasFileChange = false;
     let rateLimitNotified = false;
     let quotaMessage = '';
     const toolStarts = new Map();
@@ -1033,6 +1134,7 @@ export async function runCodexStreaming(codexBin, args, {
         session_id: sessionId,
         summary: lastMsg,
         rate_limit_notified: rateLimitNotified,
+        has_file_change: hasFileChange,
         duration_ms: dur,
         tool_calls: toolCalls,
         telemetry: measureTelemetry(usage, requests, llmDurationMs, dur),
@@ -1091,6 +1193,7 @@ export async function runCodexStreaming(codexBin, args, {
           firstTokenSeen = true;
           if (TOOL_ITEM_TYPES.has(ev.item.type)) {
             toolCalls++;
+            if (ev.item.type === 'file_change') hasFileChange = true;
             const key = ev.item.id ?? ev.item.type;
             const toolStart = toolStarts.get(key);
             if (toolStart !== undefined) {

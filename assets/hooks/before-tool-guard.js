@@ -218,7 +218,7 @@ function currentSkill(payload) {
   if (typeof payload.conversationId !== 'string' || !payload.conversationId.trim() ||
       typeof payload.lastUserInput !== 'string') return '';
   const input = payload.lastUserInput.trimStart().replace(/^<USER_REQUEST>\s*/, '').replace(/\s*<\/USER_REQUEST>\s*$/, '');
-  const command = input.match(/^(?:请用\s*)?\x60?\/(harness-auto|verify-gate|rubric-judge|postmortem|doc-garden)\x60?(?=\s|$|[：:，,])/);
+  const command = input.match(/^(?:请用\s*)?\x60?\/(harness-auto|postmortem|doc-garden)\x60?(?=\s|$|[：:，,])/);
   if (command) return command[1];
   const selected = input.match(/^(?:([\w-]+)\s*)?<SKILL>The user requested you read and use the "([\w-]+)" skill\. The path to the skill file is: [^<\r\n]+[\\/]skills[\\/]\2[\\/]SKILL\.md<\/SKILL>/);
   return selected && (!selected[1] || selected[1] === selected[2]) ? selected[2] : '';
@@ -235,10 +235,8 @@ function requiresHarness(segment, skill) {
     const action = args.split(/\s/)[0];
     if (script === 'codex-worker') {
       if (['stats', 'probe', 'help'].includes(action) || (action === 'agents' && !args.includes('--fix'))) continue;
-      if (skill === 'rubric-judge' && ['judge', 'precheck'].includes(action)) continue;
     }
     if (script === 'handoff' && ['inspect', 'resolve', 'list', 'doctor', 'repomap', 'review-pack'].includes(action)) continue;
-    if (script === 'run-verify' && skill === 'verify-gate') continue;
     if (script === 'audit-digest' && ['postmortem', 'doc-garden'].includes(skill)) continue;
     return true;
   }

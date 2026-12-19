@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { KIT_ROOT, makeTempDir, rmTempDir, runNode, writeFile } from './helpers/fixture.mjs';
-import { buildDailyReformSidecar, cleanupLegacyClaudeArtifacts, ensureCodexHooksMatcher, restoreMissingCodexAgentModels } from '../scripts/apply-config.mjs';
+import { cleanupLegacyClaudeArtifacts, ensureCodexHooksMatcher, restoreMissingCodexAgentModels } from '../scripts/apply-config.mjs';
 import { ensureTomlSectionKey, parseTomlTable } from '../scripts/harness-lib.mjs';
 
 test('global-instructions 显式启用红线与 <=60 行约束', () => {
@@ -63,9 +63,6 @@ test('apply-config: restoreMissingCodexAgentModels 修复缺失模型且 cleanup
     await cleanupLegacyClaudeArtifacts(root, ['fast-coder'], path.join(root, 'bak'));
     assert.equal(fs.existsSync(claudeRules), false);
     assert.equal(fs.existsSync(path.join(root, 'bak', 'rules', 'harness-redlines.md')), true);
-
-    const sidecar = buildDailyReformSidecar();
-    assert.ok(sidecar && Array.isArray(sidecar.agent_permissions?.access_grants));
   } finally {
     rmTempDir(root);
   }

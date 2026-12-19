@@ -299,6 +299,14 @@ test('Scope 上下文预取在安全边界内内联源码并在并行干跑注�
   assert.match(prefetched, /path="newfile\.js" status="new"/);
   assert.equal(buildScopePrefetchContext(root, ['bin.dat']), '');
   assert.equal(buildScopePrefetchContext(root, ['huge.js']), '');
+  const bigLines = Array.from({ length: 1200 }, (_, i) => `export const lineValue${i + 1} = "${'x'.repeat(40)}";`).join('\n');
+  writeFile(path.join(root, 'big-anchored.js'), bigLines);
+  const excerpted = buildScopePrefetchContext(root, ['big-anchored.js'], { specText: '修改 `lineValue600`（L600）处的取值。' });
+  assert.match(excerpted, /status="excerpt"/);
+  assert.match(excerpted, /lines="\d+-\d+\/1200"/);
+  assert.match(excerpted, /600: export const lineValue600/);
+  assert.ok(Buffer.byteLength(excerpted, 'utf8') <= 50 * 1024);
+  assert.equal(buildScopePrefetchContext(root, ['big-anchored.js'], { specText: '修改不存在的符号 `NoSuchThingXYZ`' }), '');
   assert.equal(buildScopePrefetchContext(root, ['*.js']), '');
   assert.equal(buildScopePrefetchContext(root, ['../secret.txt']), '');
   if (symlinkCreated) assert.equal(buildScopePrefetchContext(root, ['link.txt']), '');
@@ -313,7 +321,7 @@ test('Scope 上下文预取在安全边界内内联源码并在并行干跑注�
 
   const dry = JSON.parse(runNode(WORKER, ['parallel', '--work-dir', root, '--agent', 'fast-coder', '--spec-file', spec, '--dry-run'], { env }).stdout);
   assert.match(dry.workers[0].prompt_input, /<scope_files>[\s\S]*export const v = 1;/);
-  assert.equal(dry.workers[0].timeout_sec, 300);
+  assert.equal(dry.workers[0].timeout_sec, 360);
 
   const devDry = JSON.parse(runNode(WORKER, ['parallel', '--work-dir', root, '--agent', 'dev-worker', '--spec-file', spec, '--dry-run'], { env }).stdout);
   assert.equal(devDry.workers[0].timeout_sec, 600);
@@ -327,7 +335,7 @@ test('Scope 上下文预取在安全边界内内联源码并在并行干跑注�
 
   assert.equal(resolveWorkerTimeoutSec({ agentName: 'file-searcher' }), 240);
   assert.equal(resolveWorkerTimeoutSec({ agentName: 'code-reviewer', fastJudge: true }), 240);
-  assert.equal(resolveWorkerTimeoutSec({ agentName: 'fast-coder' }), 300);
+  assert.equal(resolveWorkerTimeoutSec({ agentName: 'fast-coder' }), 360);
   assert.equal(resolveWorkerTimeoutSec({ agentName: 'dev-worker' }), 600);
   assert.equal(resolveWorkerTimeoutSec({ agentName: 'code-reviewer', fastJudge: false }), 600);
   assert.equal(resolveWorkerTimeoutSec({ explicitTimeoutSec: 45, agentName: 'fast-coder' }), 45);

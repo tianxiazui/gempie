@@ -6,14 +6,13 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { findMagpieExe, isExistingFile, parseTomlTable, readJsonSafe, readUtf8 } from './harness-lib.mjs';
-import { buildDailyReformSidecar, getMagpieDataDir, validateDailySidecarGrants } from './apply-config.mjs';
+import { getMagpieDataDir } from './apply-config.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const KIT_ROOT = path.resolve(__dirname, '..');
 const HOME = path.resolve(process.env.USERPROFILE || os.homedir());
 const CONTROL_ROOT = path.resolve(process.env.GEMPIE_HOME?.trim() || path.join(HOME, '.gempie'));
-const sidecarOnly = process.argv.includes('--sidecar-only');
 const [major, minor] = process.versions.node.split('.').map(Number);
 if (major < 18 || (major === 18 && minor < 19)) {
   console.error(`要求 Node.js >= 18.19，当前版本为 ${process.version}`);
@@ -41,36 +40,6 @@ function check(name, cond, detail = '') {
 
 function testLunaMaxRule(text) {
   return String(text || '').split(/\r?\n/).some((l) => /\b(?:gpt-6-luna|6luna|luna)\b/.test(l) && /\bmax\b/.test(l) && /强制|必须|一律|只能|仅允许/.test(l));
-}
-
-function checkSidecar() {
-  const sidecarPath = path.join(HOME, '.gemini', 'config', 'sidecars', 'harness-daily-reform', 'sidecar.json');
-  if (!fs.existsSync(sidecarPath)) {
-    check('每日巡检 sidecar.json 存在或已按需停用', true);
-    return;
-  }
-  try {
-    const obj = JSON.parse(readUtf8(sidecarPath));
-    check('每日巡检 sidecar.json 存在且为合法 JSON', true);
-    const grants = obj?.agent_permissions?.access_grants;
-    const expected = buildDailyReformSidecar();
-    const valid = obj?.enabled === false || (validateDailySidecarGrants(obj) &&
-      expected.agent_permissions.access_grants.every((grant) => grants.includes(grant)));
-    check('每日巡检 Sidecar 权限有效或已停用', valid);
-    if (obj.enabled !== false) {
-      const script = path.join(CONTROL_ROOT, 'scripts', 'audit-digest.mjs');
-      const prompt = obj.args?.join('\n') || '';
-      check('巡检采集器和报告确认命令就位', isExistingFile(script) &&
-        prompt.includes(`node "${script}" --prepare`) && prompt.includes(`node "${script}" --ack <batch_id>`));
-    }
-  } catch (e) {
-    check('每日巡检 sidecar.json 解析', false, e.message);
-  }
-}
-
-if (sidecarOnly) {
-  checkSidecar();
-  process.exit(failed > 0 ? 1 : 0);
 }
 
 try {
@@ -132,9 +101,8 @@ check('反重力 hooks.json 会话启动命令指向操控目录', session?.enab
 check('反重力 hooks.json 工具拦截命令指向操控目录', guard?.enabled === true &&
   guard.PreToolUse?.some((group) => group?.hooks?.some((entry) =>
     entry?.type === 'command' && entry.command === hookCommand('before-tool-guard.js'))));
-checkSidecar();
 
-for (const sk of ['verify-gate', 'rubric-judge', 'harness-auto', 'postmortem', 'doc-garden']) {
+for (const sk of ['harness-auto', 'postmortem', 'doc-garden']) {
   check(`Skill [${sk}] 在双端就位`, isExistingFile(path.join(HOME, '.gemini', 'config', 'skills', sk, 'SKILL.md')) && isExistingFile(path.join(HOME, '.codex', 'skills', sk, 'SKILL.md')));
 }
 

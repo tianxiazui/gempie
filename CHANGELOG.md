@@ -1,5 +1,31 @@
 # 修改记录
 
+## v1.3.2（2026 年 12 月 20 日）
+
+本版以 `cf3a763` (`v1.3.1`) 为基础，发布包为 `Gempie-20261220.zip`。
+
+### 技能入口收敛与巡检 Sidecar 移除
+
+- 移除每日巡检 Sidecar（`assets/sidecars/harness-daily-reform/sidecar.json`），删除 `apply-config.mjs` 的 `--with-daily-sidecar` 写入逻辑与 `verify.mjs` 的 `--sidecar-only` 校验，并在快照校验与还原流程中保留对历史 `harness-daily-reform` 快照的兼容支持；`scripts/audit-digest.mjs` 保留供 `/postmortem` 与 `/doc-garden` 使用。
+- 删除独立的 `/verify-gate` 与 `/rubric-judge` 技能入口，将 `run-verify.mjs` 迁移至 `scripts/run-verify.mjs` 并直接纳入受管 `CONTROL_SCRIPTS`，保留 `/harness-auto` 内部验证与独立裁判闭环。
+- 受管技能收敛为 3 个（`harness-auto`、`postmortem`、`doc-garden`）；`apply-config.mjs` 部署时自动清理已退役技能残留并保持历史快照与 `claude-managed` 还原兼容，`before-tool-guard.js` 同步收窄显式技能授权正则范围。
+
+### 上下文预取、超时策略与断点保留
+
+- `worker-runtime.mjs` 新增 `extractAnchoredFileExcerpt`：超过 48 KiB 且不超过 1 MiB 的文本 Scope 文件在提供 Spec 锚点时自动按行号与符号提取上下文窗口摘录（`status="excerpt"`），降低重复 Shell 探查；`codex-worker.mjs` 与 `dag-scheduler.mjs`（含 `defer_prefetch` 延迟预取）同步透传 `specText`。
+- `resolveWorkerTimeoutSec` 将 `fast-coder` 默认总超时由 `300s` 调整至 `360s`。
+- `runAppServerWorker` 与 `runCodexStreaming` 新增 `has_file_change` 追踪；并行节点超时（`exit_code === 124`）且已产生文件变更时，由 `dag-scheduler.mjs` 输出 `timed_out_with_edits` 与 `resume_hint`，保留工作区改动执行定向收尾。
+
+### 子代理提示词与主介绍文档更新
+
+- 更新 4 个子代理提示词（`file-searcher.md`、`fast-coder.md`、`dev-worker.md`、`code-reviewer.md`），移除对已退役技能入口的引用并细化返工复审、不适用维度与流水线定向自检约束。
+- 重写 `README.md` 以对齐当前 3 技能 + 4 子代理 + 原生 Codex 架构，移除已退役 `hygiene-pack.mjs` 等过时描述，补全受管脚本清单，并在顶部新增配图 `docs/gemini-cat.jpg`。
+
+### 回归验证
+
+- 同步更新 `tests/deploy-and-optin.test.mjs`、`tests/deployment.test.mjs`、`tests/handoff.test.mjs`、`tests/hooks.test.mjs`、`tests/verify-config.test.mjs`、`tests/verify-runner.test.mjs` 与 `tests/worker-core.test.mjs`。
+- 全量 `verify.ps1` 自检通过 `29/29` 项，11 个测试文件 `159/159` 用例通过（`fail 0`、`skipped 0`），`git diff --check` 通过。
+
 ## v1.3.1（2026 年 12 月 19 日）
 
 本版以 `e8a4949` (`v1.3.0`) 为基础，发布包为 `Gempie-20261219-r2.zip`。

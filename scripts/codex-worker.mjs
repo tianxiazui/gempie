@@ -132,13 +132,13 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     ? '[环境提示: 当前工作区无 .git，不要执行 git status/diff]\n'
     : '';
   const windowsHint = !opts.rawSpec && process.platform === 'win32'
-    ? '[环境提示: Windows PowerShell 5.1 禁用 Bash 花括号展开 {a,b}；沙箱内禁止读取主目录 .codex/.config；严禁多次单文件调用 Get-Content，需用单次命令或 rg 批量检索读取；全量验证由外部 verify-gate 执行]\n'
+    ? '[环境提示: Windows PowerShell 5.1 禁用 Bash 花括号展开 {a,b}；沙箱内禁止读取主目录 .codex/.config；严禁多次单文件调用 Get-Content，需用单次命令或 rg 批量检索读取；全量验证由外部 run-verify.mjs 执行]\n'
     : '';
   const rgHint = !opts.rawSpec && !hasRipgrepInstalled()
     ? '[环境提示: 本机未安装 rg (ripgrep)，检索代码请直接使用 git grep 或 PowerShell Select-String，不要调用 rg]\n'
     : '';
   const pipelineHint = !opts.rawSpec && opts.pipelineMode && wCfg.logicalSandbox !== 'read-only'
-    ? '[流水线切片模式: 仅执行本切片 Scope 的最小定向检查（如单文件语法检查或受影响单包测试），禁止在单切片内运行全仓构建与全量 E2E 测试；全仓验证由汇总后 verify-gate 统一执行]\n'
+    ? '[流水线切片模式: 仅执行本切片 Scope 的最小定向检查（如单文件语法检查或受影响单包测试），禁止在单切片内运行全仓构建与全量 E2E 测试；全仓验证由汇总后 run-verify.mjs 统一执行]\n'
     : '';
   const reviewMode = actionName === 'judge' && agentPreset?.name === 'code-reviewer'
     ? (opts.fastJudge ? '[本次评审模式：L1 快审]' : '[本次评审模式：L2 深度评审]')
@@ -146,7 +146,7 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
   const scopeEntries = extractScopeEntries(specContent, workDir);
   const prefetch = !opts.rawSpec && wCfg.logicalSandbox !== 'read-only';
   const scopePrefetch = prefetch && !opts.deferPrefetch && scopeEntries.length > 0
-    ? buildScopePrefetchContext(workDir, scopeEntries)
+    ? buildScopePrefetchContext(workDir, scopeEntries, { specText: specContent })
     : '';
   const promptInput = opts.rawSpec
     ? specContent
@@ -160,6 +160,7 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     spec_file: item.specFile,
     scope_entries: scopeEntries,
     defer_prefetch: prefetch && Boolean(opts.deferPrefetch),
+    ...(prefetch && opts.deferPrefetch ? { spec_text: specContent } : {}),
     agent_preset: agentPreset ? {
       name: agentPreset.name, model: agentPreset.model, healthy: agentPreset.healthy,
       developer_instructions: agentPreset.developer_instructions,
@@ -289,7 +290,7 @@ function cmdStats(flags) {
 }
 
 async function runVerifyChild(task, extraFlags = {}) {
-  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'skills', 'verify-gate', 'scripts', 'run-verify.mjs');
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'run-verify.mjs');
   const fallbackScript = path.join(CONTROL_ROOT, 'scripts', 'run-verify.mjs');
   const target = isExistingFile(script) ? script : fallbackScript;
   const args = [target, '--task', task.task_id];

@@ -45,8 +45,10 @@ test('反重力逐次验证当前输入，不继承同会话历史授权或压�
   }
   assert.equal(decision('/harness-auto', gate, ''), 'deny');
   assert.equal(decision('/verify-gate', gate), 'deny');
-  assert.equal(decision('/verify-gate', 'node run-verify.mjs --task x'), 'allow');
-  assert.equal(decision('/rubric-judge', 'node codex-worker.mjs judge --task x'), 'allow');
+  assert.equal(decision('/verify-gate', 'node run-verify.mjs --task x'), 'deny');
+  assert.equal(decision('/rubric-judge', 'node codex-worker.mjs judge --task x'), 'deny');
+  assert.equal(decision('/harness-auto', 'node run-verify.mjs --task x'), 'allow');
+  assert.equal(decision('/harness-auto', 'node codex-worker.mjs judge --task x'), 'allow');
   assert.equal(decision('查询', 'node codex-worker.mjs stats'), 'allow');
   assert.equal(decision('查询', 'node handoff.mjs inspect --task x'), 'allow');
   assert.equal(decision('查询', 'node handoff.mjs inspect; node handoff.mjs reject --task x'), 'deny');
