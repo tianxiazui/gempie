@@ -641,11 +641,24 @@ test('Slim Codex 配置实际转为 app-server/exec 的配置覆盖参数并传�
   const configArgs = collectSlimCodexArgs(slimPath);
   assert.ok(configArgs.includes('-c'));
   assert.ok(configArgs.some((value) => value.includes('model_providers.magpie.base_url')));
+  assert.ok(configArgs.includes('analytics.enabled=false'));
+  assert.ok(configArgs.includes('model_providers.magpie.requires_openai_auth=true'));
+  assert.ok(!configArgs.includes('analytics.enabled="false"'));
+  assert.ok(!configArgs.includes('model_providers.magpie.requires_openai_auth="true"'));
+  const badBoolPath = path.join(root, 'bad-bool.toml');
+  writeFile(badBoolPath, '[model_providers.magpie]\nrequires_openai_auth = "yes"\n');
+  assert.throws(() => collectSlimCodexArgs(badBoolPath), /requires_openai_auth/);
   assert.equal(buildChildEnvWithManagedBin({ PATH: process.env.PATH || '' }, path.join(root, 'control')).CODEX_HOME, undefined);
   const childEnv = { ...process.env, CODEX_HOME: codexHome };
   assert.equal(buildChildEnvWithManagedBin(childEnv, path.join(root, 'control')).CODEX_HOME, codexHome);
   const args = buildCodexArgs({ workDir: root, sandbox: 'read-only', summaryFile: path.join(root, 'summary.md'), configArgs });
-  assert.ok(args.includes('model_catalog_json="catalog.json"'));
+  const expectedCatalog = path.resolve(codexHome, 'catalog.json');
+  assert.ok(args.includes(`model_catalog_json=${JSON.stringify(expectedCatalog)}`));
+  const absCatalog = path.resolve(root, 'abs-catalog.json');
+  const absCodexHome = path.join(root, 'codex-abs');
+  writeFile(path.join(absCodexHome, 'config.toml'), `model_catalog_json = ${JSON.stringify(absCatalog)}\n`);
+  const absConfigArgs = collectSlimCodexArgs(ensureSlimCodexConfig(absCodexHome));
+  assert.ok(absConfigArgs.includes(`model_catalog_json=${JSON.stringify(absCatalog)}`));
   const envMarker = path.join(root, 'codex-home.txt');
   const mockBin = createMockCodexBin(root, `
     import fs from 'node:fs';

@@ -500,9 +500,11 @@ export function resolveNativeCodexClient({ magpieDataDir = '', codexVersion = ''
 // ============================================================================
 
 export function ensureSlimCodexConfig(codexHome) {
-  const cfgPath = path.join(codexHome, 'config.toml');
+  const resolvedCodexHome = codexHome ? path.resolve(codexHome) : path.join(os.homedir(), '.codex');
+  const cfgPath = path.join(resolvedCodexHome, 'config.toml');
   const srcTable = isExistingFile(cfgPath) ? parseTomlTable(readUtf8(cfgPath)) : null;
-  const catalog = srcTable?.getField('model_catalog_json') || 'magpie-desktop-models.json';
+  const rawCatalog = (srcTable?.getField('model_catalog_json') || 'magpie-desktop-models.json').trim();
+  const catalog = path.isAbsolute(rawCatalog) ? rawCatalog : path.resolve(resolvedCodexHome, rawCatalog);
   const baseUrl = srcTable?.getField('model_providers', 'magpie', 'base_url') || 'http://127.0.0.1:3425/v1';
   const slimConfigPath = path.join(getHarnessPaths().RUNTIME_DIR, 'harness-slim.config.toml');
   const slim = [
@@ -533,19 +535,26 @@ export function collectSlimCodexArgs(slimConfigPath) {
   if (!slimConfigPath || !isExistingFile(slimConfigPath)) return [];
   const table = parseTomlTable(readUtf8(slimConfigPath));
   const values = [
-    ['model_catalog_json', table.getField('model_catalog_json')],
-    ['openai_base_url', table.getField('openai_base_url')],
-    ['analytics.enabled', table.getField('analytics', 'enabled')],
-    ['model_providers.magpie.name', table.getField('model_providers', 'magpie', 'name')],
-    ['model_providers.magpie.base_url', table.getField('model_providers', 'magpie', 'base_url')],
-    ['model_providers.magpie.wire_api', table.getField('model_providers', 'magpie', 'wire_api')],
-    ['model_providers.magpie.experimental_bearer_token', table.getField('model_providers', 'magpie', 'experimental_bearer_token')],
-    ['model_providers.magpie.requires_openai_auth', table.getField('model_providers', 'magpie', 'requires_openai_auth')],
-    ['agents.default_subagent_reasoning_effort', table.getField('agents', 'default_subagent_reasoning_effort')],
+    ['model_catalog_json', table.getField('model_catalog_json'), 'string'],
+    ['openai_base_url', table.getField('openai_base_url'), 'string'],
+    ['analytics.enabled', table.getField('analytics', 'enabled'), 'boolean'],
+    ['model_providers.magpie.name', table.getField('model_providers', 'magpie', 'name'), 'string'],
+    ['model_providers.magpie.base_url', table.getField('model_providers', 'magpie', 'base_url'), 'string'],
+    ['model_providers.magpie.wire_api', table.getField('model_providers', 'magpie', 'wire_api'), 'string'],
+    ['model_providers.magpie.experimental_bearer_token', table.getField('model_providers', 'magpie', 'experimental_bearer_token'), 'string'],
+    ['model_providers.magpie.requires_openai_auth', table.getField('model_providers', 'magpie', 'requires_openai_auth'), 'boolean'],
+    ['agents.default_subagent_reasoning_effort', table.getField('agents', 'default_subagent_reasoning_effort'), 'string'],
   ];
   const args = [];
-  for (const [key, value] of values) {
+  for (const [key, value, type] of values) {
     if (value === '' || value === undefined || value === null) continue;
+    if (type === 'boolean') {
+      if (value !== 'true' && value !== 'false') {
+        throw new Error(`Slim Codex 配置项 ${key} 的布尔值无效: ${value}`);
+      }
+      args.push('-c', `${key}=${value}`);
+      continue;
+    }
     args.push('-c', `${key}=${typeof value === 'string' ? JSON.stringify(value) : String(value)}`);
   }
   return args;

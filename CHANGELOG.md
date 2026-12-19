@@ -1,5 +1,19 @@
 # 修改记录
 
+## v1.3.1（2026 年 12 月 19 日）
+
+本版以 `e8a4949` (`v1.3.0`) 为基础，发布包为 `Gempie-20261219-r2.zip`。
+
+### 配置覆盖与真实 Codex 兼容性修复
+
+- 修复 `collectSlimCodexArgs` 将 TOML 布尔字段（`analytics.enabled`、`model_providers.magpie.requires_openai_auth`）误序列化为带引号字符串（导致 `codex.exe` 报错 `invalid type: string "true", expected a boolean`）的问题：为每个配置项显式声明 `'string'` / `'boolean'` 类型，布尔字段输出裸字面量 `true` / `false`，非法布尔值直接抛错。
+- 修复 `ensureSlimCodexConfig` 原样保留相对 `model_catalog_json` 路径（通过 `-c` 传入 `codex.exe` 触发 `AbsolutePathBuf deserialized without a base path`）的问题：相对路径统一基于 `codexHome` 解析为绝对路径，已有绝对路径原样保留。
+
+### 回归验证
+
+- `tests/worker-core.test.mjs` 新增布尔字面量、非法布尔值抛错及 `model_catalog_json` 相对/绝对路径解析断言。
+- 全量 `verify.ps1` 自检通过 `34/34` 项，11 个测试文件 `160/160` 用例通过（`fail 0`、`skipped 0`），真实 `codex.exe features list` 传入 `collectSlimCodexArgs` 参数返回退出码 `0`。
+
 ## v1.3.0（2026 年 12 月 19 日）
 
 本版以 `17f143d` (`v1.2.0`) 为基础，发布包为 `Gempie-20261219.zip`。
