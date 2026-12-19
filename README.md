@@ -9,10 +9,10 @@
 1. **项目开发文件夹（本目录，如 `F:\Gempie`）**
    - 纯净源码与便携资产仓库，可随时迁移、版本管理或复制到其他电脑，不含本机运行态垃圾文件：
      - `deploy.ps1`：一键部署/刷新入口（同步配置到 Magpie / 反重力 / Codex，并将操控脚本落盘到 `%USERPROFILE%\.gempie`）
-     - `verify.ps1`：全量自动化自检脚本（含治理包的部署与运行态校验，核验操控目录、`Magpie` 5 个 Skills 与 `magpie-memory` MCP、10 个子代理模型、Hook、`handoff.mjs` 与 `codex-worker.mjs` 全链路）
+     - `verify.ps1`：全量自动化自检脚本（含治理包的部署与运行态校验，核验操控目录、`Magpie` 5 个 Skills 与 `magpie-memory` MCP、4 个子代理模型、Hook、`handoff.mjs` 与 `codex-worker.mjs` 全链路）
      - `restore.ps1`：根据 `%USERPROFILE%\.gempie\backups\initial-snapshot\manifest.json` 还原受管项。
-     - `scripts/`：`harness-lib.mjs`（公共基础库与安全启动器）、`apply-config.mjs`（部署引擎）、`handoff.mjs`（目录级任务状态与基线总线，支持 `repomap` / `review-pack` / `doctor`）、`worker-runtime.mjs` / `dag-scheduler.mjs` / `codex-worker.mjs`（双通道并发协程池、事件驱动 DAG 调度与一键 `pipeline` 总线）、`pre-judge-check.mjs`（通用静态与红线前置预检）、`audit-digest.mjs`（增量会话与状态摩擦采集器）
-     - `assets/`：`instructions/`、`rules/`、`hooks/`、`skills/`（5 个技能，含 `skills/harness-auto/REFERENCE.md`）、`subagents/`（10 个子代理）、`sidecars/harness-daily-reform/`（默认停用）、`templates/LESSONS-GLOBAL.md`
+     - `scripts/`：`harness-lib.mjs`（公共基础库与安全启动器）、`apply-config.mjs`（部署引擎）、`handoff.mjs`（目录级任务状态与基线总线，支持 `repomap` / `review-pack` / `doctor`）、`worker-runtime.mjs` / `dag-scheduler.mjs` / `codex-worker.mjs`（原生 Codex 并发协程池、事件驱动 DAG 调度与一键 `pipeline` 总线）、`pre-judge-check.mjs`（通用静态与红线前置预检）、`audit-digest.mjs`（增量会话与状态摩擦采集器）
+     - `assets/`：`instructions/`、`rules/`、`hooks/`、`skills/`（5 个技能，含 `skills/harness-auto/REFERENCE.md`）、`subagents/`（4 个子代理）、`sidecars/harness-daily-reform/`（默认停用）、`templates/LESSONS-GLOBAL.md`
 2. **本机操控文件夹（`%USERPROFILE%\.gempie`，即 `~/.gempie`）**
    - 存放所有实际运行时的 Hook、交接调度脚本、计划状态机与原始备份（不依赖开发目录所在盘符）：
      - `hooks/`：部署落盘的 `session-start.js`、`before-tool-guard.js`
@@ -31,15 +31,17 @@
 
 ## 两级极轻闭环（`harness-auto` + `codex-worker.mjs pipeline`）
 
-默认采用**显式调用（Opt-In）**机制。在 Antigravity、Codex 或 Claude Code 的普通日常对话中，Harness 流水线不会自动触发，技能也不会隐式匹配。只有当用户显式调用 `/harness-auto`、`/verify-gate`、`/rubric-judge`、`/postmortem` 或 `/doc-garden` 时，才会激活对应的工作流与看板。
+技能只对当前显式请求生效。反重力原生 `PreToolUse` 逐次检查 `conversationId` 和 `lastUserInput`。请在消息开头使用 `/harness-auto`、`/verify-gate`、`/rubric-judge`、`/postmortem` 或 `/doc-garden`。普通追问、历史技能记录和压缩摘要不续授权。缺少字段时拒绝直接启动受管脚本，仍允许查询状态。该检查作用于反重力可见的直接命令，不限制独立终端。
+
+任务单累计最多派发 12 个裁判 Worker，跨轮计数，预演不计。派发前预留名额，执行失败也计入。接力使用 `handoff.mjs init --dir <目录> --parent-task <同工作区活动任务 ID>`，同工作区同名活动任务的 `-v2` 等版本接力自动关联。原单与接力单共享上限。出现 `JUDGE_BUDGET_EXHAUSTED` 时停止重试并交由人工裁决。
 
 日常开发主入口，在反重力单窗口内直接发：
 > 请用 `/harness-auto` 目录：`D:\your\project` 需求：<你想做什么>
 
 *极轻分工与流水线*：
 1. **一级粗拆与探查**：反重力先划定边界，并调用 `handoff.mjs repomap` 或委托 Magpie 预设 `file-searcher`（只读）定位精确文件与符号行号锚点，运行 `handoff.mjs init` 建立 Zero-Git 基线。
-2. **二次微切片 DAG 拆解**：反重力依据锚点做互斥微切片并写入 `dag.json`，优选单文件（至多 2 文件）、净改 `≤150` 行、`Spec ≤3KB`；重逻辑自动分流给 `backend-dev` / `frontend-dev`。再按风险分流为 `L0`（零模型确定性直通）、`L1`（`fast-coder` + `contract-checker` 极速流）或 `L2`（深度开发 + 全量异构裁判）。
-3. **一键 `pipeline` 托管施工、验证、自愈与审查**：通过 `codex-worker.mjs pipeline --task <id> --dag <dag.json>` 自动跑完多批并发施工、增量门禁、`auto-fixer` 原地秒级自愈（连续 2 轮同报错指纹自动熔断置 `BLOCKED`）以及 Diff-Only 异构审查（配合 `handoff.mjs review-pack`）。每次流水线的正常施工批次共享一次施工轮次，修复另计。L0 默认在验证失败时直接返回。机械护栏会以 `SLICE_TOO_COARSE` 阻断过粗切片，并通过 `slice_warnings` 提前预警；必要时可用 `--allow-coarse-slice` 放行。批内恰好 `3` 路 Luna 时默认并发上限为 `2`，`4` 路及以上默认上限为 `3`（亦可通过 `--max-concurrent <n>` 显式指定）。
+2. **二次微切片 DAG 拆解**：反重力依据锚点做互斥微切片并写入 `dag.json`，优选单文件（至多 2 文件）、净改 `≤150` 行、`Spec ≤3KB`；重逻辑自动分流给 `dev-worker`。再按风险分流为 `L0`（零模型确定性直通）、`L1`（`fast-coder` + `code-reviewer --fast` 极速流）或 `L2`（`dev-worker` 深度开发 + `code-reviewer` 深度异构裁判）。
+3. **一键 `pipeline` 托管施工、验证、自愈与审查**：通过 `codex-worker.mjs pipeline --task <id> --dag <dag.json>` 自动跑完多批并发施工、增量门禁、`fast-coder` 原地秒级自愈（连续 2 轮同报错指纹自动熔断置 `BLOCKED`）以及 Diff-Only 异构审查（配合 `handoff.mjs review-pack`）。每次流水线的正常施工批次共享一次施工轮次，修复另计。L0 默认在验证失败时直接返回。机械护栏会以 `SLICE_TOO_COARSE` 阻断过粗切片，并通过 `slice_warnings` 提前预警；必要时可用 `--allow-coarse-slice` 放行。批内恰好 `3` 路 Luna 时默认并发上限为 `2`，`4` 路及以上默认上限为 `3`（亦可通过 `--max-concurrent <n>` 显式指定）。
 4. **终审裁决与归档**：反重力仅审阅 `≤30 行` 汇总简报与真实退出码，拍板通过后走 `archive` 归档。
 
 ### 实用运维入口
@@ -92,21 +94,21 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 
 ---
 
-## 5 个技能与 10 个子代理分工
+## 5 个技能与 4 个子代理分工
 
 ### 5 个技能（Skills，双端统一软链/同步）
 
 | 技能名称 | 适用阶段 | 核心作用 |
 | --- | --- | --- |
-| `harness-auto` | 两级拆解与流水线闭环 | 一级定界 + `repomap`/`file-searcher` 锚点 -> 二次微切片 DAG（优选单文件、至多 2 文件、净改 `≤150` 行、`Spec ≤3KB`；重逻辑分流给 `backend-dev` / `frontend-dev`）-> `codex-worker.mjs pipeline`（`L0`/`L1`/`L2` 并发、自愈、Diff-Only 快审）-> 终审归档 |
+| `harness-auto` | 两级拆解与流水线闭环 | 一级定界 + `repomap`/`file-searcher` 锚点 -> 二次微切片 DAG（优选单文件、至多 2 文件、净改 `≤150` 行、`Spec ≤3KB`；重逻辑分流给 `dev-worker`）-> `codex-worker.mjs pipeline`（`L0`/`L1`/`L2` 并发、自愈、Diff-Only 快审）-> 终审归档 |
 | `verify-gate` | 验证门禁 | 在 `CI=true` / `NO_COLOR=1` / `PAGER=cat` 下并发验证 `Typecheck ∥ Lint ∥ Test` 后串行 `Build`（由 `run-verify.mjs` 驱动） |
 | `rubric-judge` | 独立裁判 | 4 维度（1–5 分，任一 `<4` 打回）独立审校标准与 `PASS / IMPL_FIX / ARCH_MISMATCH` 路由协议 |
 | `postmortem` | 进化复盘 | 任务熔断或返工后定位防线缺口，补充回归测试或 Hook 防线并写入 `LESSONS-GLOBAL.md` 与 `magpie-memory` |
 | `doc-garden` | 巡检清理 | 定期巡检 `active/` 僵尸或孤立状态、精简双层记忆并检查 `global-instructions.md` ≤ 60 行 |
 
-### 10 个子代理定位与默认模型设定
+### 4 个子代理定位与默认模型设定
 
-便携包为 10 个 Magpie 子代理提供默认模型。重跑 `.\deploy.ps1` 会将模板模型写入 `library.json`，再通过 `magpie library sync` 同步到 `~/.codex/agents/*.toml`。
+便携包为 4 个 Magpie 子代理提供默认模型。重跑 `.\deploy.ps1` 会将模板模型写入 `library.json`，再通过 `magpie library sync` 同步到 `~/.codex/agents/*.toml`（并自动清理已退役的历史子代理残留）。
 
 `codex-worker.mjs agents` 会合并桌面模型目录和 `providers.json` 中已启用的自定义 Provider 模型。绑定的 Provider 被关闭时，`agents` 会提示告警。`file-searcher` 的模型校验通过时，`research` 会自动挂载该预设。模型前缀发生变化时，运行时可映射到目录中的对应模型。可用 `MAGPIE_PROVIDERS_JSON` 显式指定配置文件。
 
@@ -115,19 +117,13 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 | 子代理名称 | 分组与权限 | 默认模型设定（可在 Magpie UI 随时切换） | 核心职责 |
 | --- | --- | --- | --- |
 | `file-searcher` | 探查组（绝对只读） | `auto/gpt-6.1-terra` | 快速定位文件、符号与调用链摘要 |
-| `system-architect` | 规划组（只读方案） | `auto/gpt-6.3-astra` | 架构边界划分、Trade-off 推演与方案定界 |
-| `fast-coder` | 执行组（高速极简-可写） | `auto/gpt-6.3-astra`（`codex-worker` 默认 `medium`） | 面向二次拆解原子微切片（优选单文件、至多 2 文件、净改 `≤150` 行、`Spec ≤3KB`）的高速实现；重逻辑自动分流给 `backend-dev` / `frontend-dev` |
-| `auto-fixer` | 自愈组（可写） | `auto/gpt-6.3-astra`（`codex-worker` 默认 `medium`） | 静态门禁、Typecheck/Lint/单测报错与裁判单项扣分的原地秒级最小补丁 |
-| `backend-dev` | 执行组（Scope 内可写） | `auto/gpt-6.3-astra` | 按 Plan Scope 实现后端逻辑并自检 `verify-gate` |
-| `frontend-dev` | 执行组（Scope 内可写） | `auto/gpt-6.3-astra` | 按 Plan Scope 实现 UI/状态流并自检 `verify-gate` |
-| `contract-checker` | 裁判组（只读异构快审） | `auto/gpt-6.2-sol` | 面向 L1 常规改动的 Diff-Only 只读异构快审并按 `rubric-judge` 打分 |
-| `backend-code-reviewer` | 裁判组（只读） | `auto/gpt-6.2-sol` | 独立评审后端改动并按 `rubric-judge` 打分 |
-| `frontend-code-reviewer` | 裁判组（只读） | `auto/gpt-6.2-sol` | 独立评审前端改动并按 `rubric-judge` 打分 |
-| `frontend-visual-reviewer` | 裁判组（只读运行态） | `auto/gpt-6.3-astra` | 核验真实运行截图、视口布局与零 Console Error |
+| `fast-coder` | 执行组（高速极简与自愈-可写） | `auto/gpt-6.3-astra`（`codex-worker` 默认 `medium`） | 面向二次拆解原子微切片（优选单文件、至多 2 文件、净改 `≤150` 行、`Spec ≤3KB`）的高速实现，以及门禁/单测/裁判扣分原地微修；重逻辑自动分流给 `dev-worker` |
+| `dev-worker` | 执行组（深度开发-可写） | `auto/gpt-6.3-astra` | 按 Plan Scope 实现跨文件核心业务逻辑、前后端接口与状态流重构并自检 `verify-gate` |
+| `code-reviewer` | 裁判组（只读异构） | `auto/gpt-6.2-sol` | 唯一只读异构裁判；L1（`--fast`）基于 Diff 与日志闪电快审，L2 按改动范围覆盖前后端质量与安全深度评审，按 `rubric-judge` 4 维度打分 |
 
-完整评审根据 Scope 中的扩展名选择角色。`.jsx`、`.tsx`、`.vue`、`.svelte`、`.css`、`.scss`、`.html` 走前端评审，其他条目走后端评审。混合范围会调用两个角色，两个报告都通过才可验收。`--judge-agent` 可显式指定单个角色。视觉评审需单独调用。
+完整评审默认统一派发 `code-reviewer`；L1 快审使用 `--fast`（默认 `medium`），L2 深度评审默认 `high`，并根据 Scope 是否包含前端文件（`.jsx`、`.tsx`、`.vue`、`.svelte`、`.css`、`.scss`、`.html`）自动应用对应检查维度。`--judge-agent` 可显式覆盖指定角色。
 
-当 `.toml` 只绑定模型时，执行器依次从同名 Markdown 文件和 Magpie 的 `prompt` 读取角色正文。HTTP 写入任务必须返回 `completed` 状态和包含实际变更的 `edits` 数组，支持纯 JSON 或单个 JSON 代码块。只读任务需要非空最终正文。
+当 `.toml` 只绑定模型时，执行器依次从同名 Markdown 文件和 Magpie 的 `prompt` 读取角色正文。全部节点均通过原生 `codex.exe`（常驻 `app-server` 守护池或降级 `codex exec`）执行，并在写切片不超过 2 文件 / 48 KiB 时自动预取内联 `<scope_files>` 原文以降低重复 Shell 探查耗时。
 
 ---
 
@@ -139,4 +135,4 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 2. **Skills 规范路径**：所有 Skill 必须位于 `~/.config/magpie/library/skills/<skill-name>/SKILL.md`，`~/.codex/skills/<skill-name>` 为指向它的目录联接点。
 3. **Hook 命令与容错规范**：Windows 下 `hooks.json` 统一使用 `node "<%USERPROFILE%\\.gempie\\hooks\\...>"`，Codex `PreToolUse` 已内置写操作 `matcher` 避免只读工具冷启；所有 Hook 脚本均带顶层 `try/catch` fail-open 兜底，`before-tool-guard.js` 亦拦截裸用无 `-UseBasicParsing` 的 PowerShell `Invoke-WebRequest`（防止非交互后台 0 字节卡死）。
 4. **PowerShell 5.1 JSON 与编码注意**：套件内全部 JSON 解析、配置合并与基线快照对比统一交由 Node.js（UTF-8）处理。
-5. **Magpie 环境变量并发配置**：支持通过 `GEMPIE_MAX_CONCURRENT`（默认写入 `~/.codex/config.toml` 的 `[shell_environment_policy.set]`，默认 `10`，上限 `150`）、`GEMPIE_CHANNEL`（`auto`/`http`/`app-server`/`exec`）与 `GEMPIE_GATEWAY_URL` 控制双通道并发与路径租约调度。
+5. **Magpie 环境变量并发配置**：支持通过 `GEMPIE_MAX_CONCURRENT`（默认写入 `~/.codex/config.toml` 的 `[shell_environment_policy.set]`，默认 `10`，上限 `150`）与 `GEMPIE_CHANNEL`（`auto`/`app-server`/`exec`）控制原生 Codex 并发与路径租约调度。

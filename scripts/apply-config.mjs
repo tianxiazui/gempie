@@ -13,6 +13,7 @@ import {
   ensureCodexAgentTomlModelAsync,
   ensureTomlSectionKey,
   findMagpieExe,
+  isExistingFile,
   parseCodexAgentToml,
   sha256Bytes,
   sha256Text as sha256,
@@ -31,6 +32,16 @@ const DAILY_REFORM_SIDECAR = path.join('sidecars', 'harness-daily-reform', 'side
 const SNAPSHOT_COPY_OPTIONS = { recursive: true, force: true, verbatimSymlinks: true };
 const CONTROL_SCRIPTS = ['harness-lib.mjs', 'handoff.mjs', 'worker-runtime.mjs', 'dag-scheduler.mjs', 'codex-worker.mjs', 'pre-judge-check.mjs', 'audit-digest.mjs'];
 const RETIRED_SCRIPTS = ['hygiene-pack.mjs', 'run-verify.ps1', 'verify.mjs'];
+const RETIRED_SUBAGENTS = [
+  'system-architect', 'auto-fixer', 'backend-dev', 'frontend-dev',
+  'contract-checker', 'backend-code-reviewer', 'frontend-code-reviewer', 'frontend-visual-reviewer',
+];
+const OPTIONAL_NEW_SUBAGENTS = ['dev-worker', 'code-reviewer'];
+const OPTIONAL_NEW_SUBAGENT_IDS = new Set(OPTIONAL_NEW_SUBAGENTS.flatMap((name) => [
+  `magpie-library-dir/subagents/${name}.md`,
+  `codex-agents-dir/${name}.md`,
+  `codex-agents-dir/${name}.toml`,
+]));
 const CONTROL_HOOKS = ['session-start.js', 'before-tool-guard.js'];
 const MAGPIE_OPTIONS = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, windowsHide: true };
 const SKILL_NAMES = ['verify-gate', 'rubric-judge', 'harness-auto', 'postmortem', 'doc-garden'];
@@ -160,6 +171,7 @@ export async function cleanupLegacyClaudeArtifacts(homeDir = HOME, managedAgentN
       } else {
         if (!entry.isFile()) return;
         const tpl = dir === 'rules' ? path.join(KIT_ROOT, 'assets', 'rules', 'redlines.md') : path.join(KIT_ROOT, 'assets', 'subagents', name);
+        if (!await pathExists(tpl)) return;
         const normEol = (t) => t.replace(/\r\n/g, '\n');
         if (normEol(await readUtf8(file)) !== normEol(await readUtf8(tpl))) return;
       }
@@ -255,7 +267,8 @@ function snapshotTargets(magpieDir) {
     { id: 'codex-hooks', type: 'file', src: path.join(HOME, '.codex', 'hooks.json'), backupRel: 'codex/hooks.json' },
   ];
   targets.push({ id: 'codex-config', type: 'file', src: path.join(HOME, '.codex', 'config.toml'), backupRel: 'codex/config.toml' });
-  const agents = fs.readdirSync(path.join(KIT_ROOT, 'assets', 'subagents')).filter((name) => name.endsWith('.md'));
+  const activeAgents = fs.readdirSync(path.join(KIT_ROOT, 'assets', 'subagents')).filter((name) => name.endsWith('.md'));
+  const agents = [...new Set([...activeAgents, ...RETIRED_SUBAGENTS.map((name) => `${name}.md`)])].sort();
   const members = {
     'magpie-library-dir': ['instructions.md', 'instructions/codex.md', 'commands/postmortem.md', 'commands/doc-garden.md',
       ...agents.map((name) => `subagents/${name}`), ...SKILL_NAMES.map((name) => `skills/${name}`)],
@@ -299,9 +312,8 @@ async function currentDigest(file) {
   return entry ? fingerprint(file, entry) : null;
 }
 
-async function recordDeployment(magpieDir, withDailySidecar) {
+async function deploymentDigests(magpieDir, withDailySidecar, previous) {
   const record = {};
-  const previous = await statOptional(deploymentRecord) ? JSON.parse(await readUtf8(deploymentRecord)) : {};
   for (const item of snapshotTargets(magpieDir).managed) {
     if (item.id === 'gemini-sidecar-daily-reform' && !withDailySidecar) {
       if (Object.hasOwn(previous, item.id)) record[item.id] = previous[item.id];
@@ -309,8 +321,7 @@ async function recordDeployment(magpieDir, withDailySidecar) {
     }
     record[item.id] = await currentDigest(item.src);
   }
-  await atomicWrite(deploymentRecord, JSON.stringify(record, null, 2));
-  await fsp.rm(restoredRecord, { force: true });
+  return record;
 }
 
 function isStrictChild(root, file) {
@@ -371,6 +382,7 @@ async function validateLegacyItems(items, magpieDir, legacy, managed) {
         if (!isStrictChild(await fsp.realpath(snapshotRoot), await fsp.realpath(path.dirname(source)))) throw new Error(`快照备份路径无效 ${member.id}`);
         await fingerprint(source, original);
       }
+      if (!original && OPTIONAL_NEW_SUBAGENT_IDS.has(member.id)) continue;
       results.push({ ...member, backupRel, existed: Boolean(original) });
     }
   }
@@ -378,18 +390,37 @@ async function validateLegacyItems(items, magpieDir, legacy, managed) {
   return results;
 }
 
-async function validateSnapshot(magpieDir) {
-  const manifest = JSON.parse(await readUtf8(path.join(snapshotRoot, 'manifest.json')));
+async function snapshotItem(target, directory) {
+  const entry = await statOptional(target.src);
+  const digest = entry ? await fingerprint(target.src, entry) : null;
+  if (entry) {
+    if (!entry.isSymbolicLink() && entry.isDirectory() !== (target.type === 'dir')) throw new Error(`配置类型错误 ${target.src}`);
+    const dest = path.join(directory, target.backupRel);
+    await ensureDir(path.dirname(dest));
+    await fsp.cp(target.src, dest, SNAPSHOT_COPY_OPTIONS);
+    if (await currentDigest(dest) !== digest) throw new Error(`备份校验失败 ${target.src}`);
+  }
+  return { ...target, existed: Boolean(entry), digest };
+}
+
+async function validateSnapshot(magpieDir, { upgrade = false } = {}) {
+  const manifestPath = path.join(snapshotRoot, 'manifest.json');
+  const manifest = JSON.parse(await readUtf8(manifestPath));
   const { managed, legacy } = snapshotTargets(magpieDir);
   const isLegacy = manifest.version === undefined;
   if ((!isLegacy && manifest.version !== 2) || manifest.home !== HOME ||
       ((!isLegacy || manifest.control_root !== undefined) && manifest.control_root !== CONTROL_ROOT) ||
       ((!isLegacy || manifest.magpie_dir !== undefined) && manifest.magpie_dir !== magpieDir) ||
       !Array.isArray(manifest.items) || !manifest.items.length) throw new Error('快照版本、目录归属或条目无效');
-  if (isLegacy) return validateLegacyItems(manifest.items, magpieDir, legacy, managed);
+  const results = isLegacy ? await validateLegacyItems(manifest.items, magpieDir, legacy, managed) : [];
   const expected = new Map(managed.map((target) => [target.id, target]));
-  const results = [];
-  for (const item of manifest.items) {
+  if (isLegacy) {
+    for (const id of expected.keys()) if (!OPTIONAL_NEW_SUBAGENT_IDS.has(id)) expected.delete(id);
+    for (const item of results) if (item.existed) expected.delete(item.id);
+  }
+  const items = isLegacy ? (manifest.agentItems ??= []) : manifest.items;
+  if (!Array.isArray(items)) throw new Error('快照代理条目无效');
+  for (const item of items) {
     const target = expected.get(item.id);
     if (!target || target.src !== item.src || target.backupRel !== item.backupRel || target.type !== item.type ||
         typeof item.existed !== 'boolean') throw new Error(`快照条目无效 ${item.id}`);
@@ -399,17 +430,36 @@ async function validateSnapshot(magpieDir) {
     if (Boolean(entry) !== item.existed || (entry && !entry.isSymbolicLink() &&
         !(item.type === 'dir' ? entry.isDirectory() : entry.isFile()))) throw new Error(`备份文件缺失或类型错误 ${backup}`);
     if ((entry ? await fingerprint(backup, entry) : null) !== item.digest) throw new Error(`备份校验失败 ${backup}`);
-    results.push({ ...target, existed: item.existed });
+    results.push({ ...target, existed: item.existed, digest: item.digest });
   }
   expected.delete('scripts/verify.mjs');
-  if (expected.size) throw new Error('快照条目不完整');
+  if ([...expected.keys()].some(id => !OPTIONAL_NEW_SUBAGENT_IDS.has(id))) throw new Error('快照条目不完整');
+  if (expected.size) {
+    const deployed = await statOptional(deploymentRecord) ? JSON.parse(await readUtf8(deploymentRecord)) : {};
+    const hasAgentEntries = items.some(item => OPTIONAL_NEW_SUBAGENT_IDS.has(item.id));
+    for (const target of expected.values()) {
+      if (hasAgentEntries) throw new Error(`快照条目不完整：${target.id}`);
+      if (await statOptional(path.join(snapshotRoot, target.backupRel))) {
+        throw new Error(`快照条目不完整，存在未登记的备份：${target.id}`);
+      }
+    }
+    const initialCount = items.length;
+    for (const target of expected.values()) {
+      if (Object.hasOwn(deployed, target.id)) {
+        results.push({ ...target, existed: false, digest: null });
+      } else if (upgrade) {
+        items.push(await snapshotItem(target, snapshotRoot));
+      }
+    }
+    if (items.length !== initialCount) await atomicWrite(manifestPath, JSON.stringify(manifest, null, 2));
+  }
   return results;
 }
 
 async function runBackup(magpieExe, magpieDir) {
   const snapDir = snapshotRoot;
   if (await statOptional(snapDir)) {
-    await validateSnapshot(magpieDir);
+    await validateSnapshot(magpieDir, { upgrade: true });
     return snapDir;
   }
   await ensureDir(path.dirname(snapDir));
@@ -417,16 +467,7 @@ async function runBackup(magpieExe, magpieDir) {
   try {
     const items = [];
     for (const target of snapshotTargets(magpieDir).managed) {
-      const entry = await statOptional(target.src);
-      const digest = entry ? await fingerprint(target.src, entry) : null;
-      if (entry) {
-        if (!entry.isSymbolicLink() && entry.isDirectory() !== (target.type === 'dir')) throw new Error(`配置类型错误 ${target.src}`);
-        const dest = path.join(staging, target.backupRel);
-        await ensureDir(path.dirname(dest));
-        await fsp.cp(target.src, dest, SNAPSHOT_COPY_OPTIONS);
-        if (await fingerprint(dest, await fsp.lstat(dest)) !== digest) throw new Error(`备份校验失败 ${target.src}`);
-      }
-      items.push({ ...target, existed: Boolean(entry), digest });
+      items.push(await snapshotItem(target, staging));
     }
     await writeUtf8(path.join(staging, 'manifest.json'), JSON.stringify({ version: 2, created_at: new Date().toISOString(), home: HOME, control_root: CONTROL_ROOT, magpie_dir: magpieDir, items }, null, 2));
     await fsp.rename(staging, snapDir);
@@ -460,7 +501,7 @@ function runMagpieSync(magpieExe, { preserveClaudeMd = false } = {}) {
 
 async function reconcileAppliedCodexSubagents(libJson, codexAgentsDir, subagentEntries) {
   const managedNames = subagentEntries.filter((e) => e?.name && (!Array.isArray(e.agents) || e.agents.includes('codex'))).map((e) => e.name);
-  const managedSet = new Set(managedNames);
+  const managedSet = new Set([...managedNames, ...RETIRED_SUBAGENTS]);
   const diskRecords = (await Promise.all(managedNames.map(async (name) => {
     const tomlPath = path.join(codexAgentsDir, `${name}.toml`);
     const bytes = await fsp.readFile(tomlPath).catch(() => null);
@@ -488,6 +529,7 @@ export async function restoreMissingCodexAgentModels(agentsDir, subagents) {
     const { name, model } = entries[idx];
     try {
       const res = await ensureCodexAgentTomlModelAsync(tomlPath, model, { syncExisting: true });
+      if (res.reason === 'skipped') return { warning: `Magpie 同步后缺少可用的子代理配置文件：${tomlPath}` };
       if (res.reason === 'model_key_conflict') return { warning: `[WARN] ${path.basename(tomlPath)} 的顶层 model 键冲突，跳过模型同步` };
       if (res.reason === 'updated_model') { changed = true; return { info: `[Deploy] 已同步 Codex 子代理 ${name} 的模型：${res.previousModel} -> ${res.model}` }; }
       if (res.updated) { changed = true; return { info: `[Deploy] 已补回 Codex 子代理模型绑定: ${name} -> ${res.model}` }; }
@@ -551,17 +593,36 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
   const hooksPath = path.join(HOME, '.gemini', 'config', 'hooks.json');
   await readGeminiHooks(hooksPath);
   const snapshotDir = await runBackup(magpieExe, magpieDir);
-  if (!await statOptional(deploymentRecord) && await statOptional(restoredRecord)) {
-    let prevRestored = null;
-    try { prevRestored = JSON.parse(await readUtf8(restoredRecord)); } catch {}
-    const prevManagedSidecar = prevRestored && typeof prevRestored === 'object' && 'status' in prevRestored
-      ? Boolean(prevRestored.managed_sidecar)
-      : Boolean(prevRestored && typeof prevRestored === 'object' && Object.hasOwn(prevRestored, 'gemini-sidecar-daily-reform'));
+  const deployed = await statOptional(deploymentRecord) ? JSON.parse(await readUtf8(deploymentRecord)) : null;
+  const before = deployed && await deploymentDigests(magpieDir, options.withDailySidecar, deployed);
+  if (!deployed) {
+    const previous = await statOptional(restoredRecord) ? JSON.parse(await readUtf8(restoredRecord)) : null;
+    const pendingSidecar = previous?.status === 'deploying' && previous.managed_sidecar;
     await atomicWrite(restoredRecord, JSON.stringify({
       status: 'deploying',
-      managed_sidecar: Boolean(prevManagedSidecar || options.withDailySidecar),
+      managed_sidecar: Boolean(pendingSidecar || options.withDailySidecar),
     }, null, 2));
   }
+  try {
+    await applyDeployment(magpieExe, magpieDir, options, snapshotDir);
+  } catch (error) {
+    if (before) {
+      const partial = await deploymentDigests(magpieDir, options.withDailySidecar, deployed);
+      for (const [id, digest] of Object.entries(partial)) {
+        if (digest !== before[id]) deployed[id] = digest;
+      }
+      await atomicWrite(deploymentRecord, JSON.stringify(deployed, null, 2));
+    }
+    throw error;
+  }
+  const record = await deploymentDigests(magpieDir, options.withDailySidecar, deployed ?? {});
+  await atomicWrite(deploymentRecord, JSON.stringify(record, null, 2));
+  await fsp.rm(restoredRecord, { force: true });
+  console.log(`[Deploy] 已同步本机操控目录: ${CONTROL_ROOT}`);
+  console.log('[Deploy] Gempie (反重力 IDE ~/.gemini/config + Codex ~/.codex) 四层 Harness 部署完成！');
+}
+
+async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   const codexConfigPath = path.join(HOME, '.codex', 'config.toml');
   await Promise.all([
     ...CONTROL_HOOKS.map((name) => copyFileIfChanged(path.join(KIT_ROOT, 'assets', 'hooks', name), path.join(CONTROL_ROOT, 'hooks', name))),
@@ -598,6 +659,7 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
     deploySkills(path.join(magpieLibDir, 'skills')),
     ensureDir(magpieSubagentsDir).then(() => false),
     ...subagentTemplates.map(({ file, rawTemplate }) => writeUtf8IfChanged(path.join(magpieSubagentsDir, file), rawTemplate)),
+    ...RETIRED_SUBAGENTS.map((name) => removePathIfPresent(path.join(magpieSubagentsDir, `${name}.md`))),
     ...Array.from(retiredManagedCommands).map((n) => removePathIfPresent(path.join(magpieLibDir, 'commands', `${n}.md`))),
   ])).some(Boolean);
 
@@ -615,6 +677,7 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
   }
   libJson.skills = Array.from(skillMap.values());
   const subagentMap = new Map((Array.isArray(libJson.subagents) ? libJson.subagents : []).filter((s) => s?.name).map((s) => [s.name, s]));
+  for (const name of RETIRED_SUBAGENTS) subagentMap.delete(name);
   for (const e of subagentEntries) subagentMap.set(e.name, e);
   libJson.subagents = Array.from(subagentMap.values());
   const remainingCmds = (Array.isArray(libJson.commands) ? libJson.commands : []).filter((c) => !c || !retiredManagedCommands.has(c.name));
@@ -639,7 +702,7 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
   });
   libJson.env = Array.from(envMap.values());
 
-  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
+  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
   if (libJson.applied?.claude && typeof libJson.applied.claude === 'object') {
     for (const [secKey, sec] of Object.entries(libJson.applied.claude)) {
       if (Array.isArray(sec)) {
@@ -655,8 +718,8 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
   const libraryChanged = !prevLibState.exists || !isLibrarySemanticallyEqual(prevLibJson, libJson);
   if (libraryChanged) { await atomicWrite(libJsonPath, JSON.stringify(libJson, null, 2)); console.log(`[Deploy] 已更新 Magpie library.json: ${libJsonPath}`); }
   const codexHooksPath = path.join(HOME, '.codex', 'hooks.json');
-  const [missingAgents, hasCodexAgentsMd, hasCodexHooks] = await Promise.all([
-    Promise.all(subagentEntries.map(({ name }) => Promise.all([pathExists(path.join(codexAgentsDir, `${name}.toml`)), pathExists(path.join(codexAgentsDir, `${name}.md`))]).then(([a, b]) => a || b))).then((r) => r.some((x) => !x)),
+  const missingAgents = subagentEntries.some(({ name }) => !isExistingFile(path.join(codexAgentsDir, `${name}.toml`)));
+  const [hasCodexAgentsMd, hasCodexHooks] = await Promise.all([
     pathExists(path.join(HOME, '.codex', 'AGENTS.md')),
     pathExists(codexHooksPath),
   ]);
@@ -667,8 +730,14 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
     runMagpieSync(magpieExe, { preserveClaudeMd: true });
     await fsp.unlink(pendingSync);
   } else console.log('[skip] Magpie library 无变更，跳过 sync');
+  const retiredCodexRemoved = (await Promise.all(
+    RETIRED_SUBAGENTS.flatMap((name) => [
+      removePathIfPresent(path.join(codexAgentsDir, `${name}.toml`)),
+      removePathIfPresent(path.join(codexAgentsDir, `${name}.md`)),
+    ]),
+  )).some(Boolean);
   const modelsChanged = await restoreMissingCodexAgentModels(codexAgentsDir, subagentEntries);
-  if (shouldSync || modelsChanged) {
+  if (shouldSync || modelsChanged || retiredCodexRemoved) {
     const postLib = (await pathExists(libJsonPath)) ? JSON.parse(await readUtf8(libJsonPath)) : structuredClone(libJson);
     if (await reconcileAppliedCodexSubagents(postLib, codexAgentsDir, subagentEntries)) await atomicWrite(libJsonPath, JSON.stringify(postLib, null, 2));
   }
@@ -687,21 +756,11 @@ async function runDeploy(magpieExe, magpieDir, options = {}) {
       if (entry?.isSymbolicLink()) { await geminiSkillsReady; if (await pathExists(path.join(target, 'SKILL.md'))) return; }
       await replaceDirectory(path.join(KIT_ROOT, 'assets', 'skills', name), target);
     })),
-    (async () => {
-      await ensureDir(codexAgentsDir);
-      await Promise.all(subagentTemplates.map(async ({ file }) => {
-        const base = path.basename(file, '.md'), dt = path.join(codexAgentsDir, `${base}.toml`), dm = path.join(codexAgentsDir, file);
-        if (!await pathExists(dt) && !await pathExists(dm)) { await fsp.cp(path.join(subagentDir, file), dm, { force: true }); }
-      }));
-    })(),
-    cleanupLegacyClaudeArtifacts(HOME, subagentEntries.map((e) => e.name), path.join(snapshotDir, 'claude-managed')),
+    cleanupLegacyClaudeArtifacts(HOME, [...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS], path.join(snapshotDir, 'claude-managed')),
   ]);
   if (!options.skipRg && process.env.GEMPIE_SKIP_RG !== '1') {
     await ensureRipgrep({ controlRoot: CONTROL_ROOT, homeDir: HOME, env: process.env, warn: console.log });
   }
-  await recordDeployment(magpieDir, options.withDailySidecar);
-  console.log(`[Deploy] 已同步本机操控目录: ${CONTROL_ROOT}`);
-  console.log('[Deploy] Gempie (反重力 IDE ~/.gemini/config + Codex ~/.codex) 四层 Harness 部署完成！');
 }
 
 async function atomicWrite(file, text) {
@@ -797,7 +856,7 @@ async function runRestore(magpieExe, magpieDir) {
   const conflicts = [];
   for (const item of validated) {
     if (deployed && !Object.hasOwn(deployed, item.id)) {
-      if (item.id === 'gemini-sidecar-daily-reform') continue;
+      if (item.id === 'gemini-sidecar-daily-reform' || OPTIONAL_NEW_SUBAGENT_IDS.has(item.id)) continue;
       throw new Error(`部署记录缺少 ${item.id}`);
     }
     if (!deployed && restored?.status === 'deploying' && item.id === 'gemini-sidecar-daily-reform' && !restored.managed_sidecar) {
@@ -812,8 +871,10 @@ async function runRestore(magpieExe, magpieDir) {
   }
   const claudeDir = path.join(snapshotRoot, 'claude-managed');
   if (await statOptional(claudeDir)) {
+    const activeAgentFiles = fs.readdirSync(path.join(KIT_ROOT, 'assets', 'subagents')).filter((name) => name.endsWith('.md'));
+    const allAgentFiles = [...new Set([...activeAgentFiles, ...RETIRED_SUBAGENTS.map((name) => `${name}.md`)])];
     const files = ['settings.json', 'rules/harness-redlines.md', ...SKILL_NAMES.map((name) => `skills/${name}`),
-      ...fs.readdirSync(path.join(KIT_ROOT, 'assets', 'subagents')).filter((name) => name.endsWith('.md')).map((name) => `agents/${name}`)];
+      ...allAgentFiles.map((name) => `agents/${name}`)];
     for (const file of files) {
       const backup = path.join(claudeDir, file);
       const backupEntry = await statOptional(backup);

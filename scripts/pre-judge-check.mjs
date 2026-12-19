@@ -4,7 +4,8 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { runWithConcurrency } from './harness-lib.mjs';
+import { buildWinCmdSpawn, runWithConcurrency } from './harness-lib.mjs';
+import { findPathExecutable } from './worker-runtime.mjs';
 
 const JS_FILE = /\.(?:js|mjs|cjs)$/i;
 const ARTIFACT = /(?:\.(?:exe|dll|so|dylib|pdb|tmp)$|(?:^|\/)(?:dist|build|\.next)\/)/i;
@@ -17,6 +18,7 @@ const LAYOUT_PROPERTIES = new Set([
   'right', 'bottom', 'margin', 'padding', 'font-size', 'all',
 ]);
 const SYNTAX_CHECK_TIMEOUT_MS = 15000;
+const STATIC_CHECK_TIMEOUT_MS = 60000;
 const packageTypeCache = new Map();
 
 function collectPaths(...lists) {
@@ -265,6 +267,109 @@ function collectVerifyLogIssues(inspectSnapshot, { requireVerifyLog = true } = {
   return issues;
 }
 
+function findNearestFileUpward(startFileOrDir, stopRoot, targetFileName) {
+  const root = path.resolve(stopRoot);
+  let cur = path.resolve(startFileOrDir);
+  try {
+    if (fs.statSync(cur, { throwIfNoEntry: false })?.isFile()) cur = path.dirname(cur);
+  } catch {
+    cur = path.dirname(cur);
+  }
+  while (true) {
+    const candidate = path.join(cur, targetFileName);
+    if (fileStat(candidate)) return { dir: cur, file: candidate };
+    if (cur === root) break;
+    const rel = path.relative(root, cur);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+async function collectGoStaticIssuesAsync(workspace, files, outsideKeys) {
+  const blocking = [];
+  const root = path.resolve(workspace);
+  const goFiles = [];
+  for (const file of files) {
+    if (!/\.go$/i.test(file)) continue;
+    const key = process.platform === 'win32' ? file.toLowerCase() : file;
+    if (outsideKeys.has(key)) continue;
+    const absPath = path.resolve(root, file);
+    if (fileStat(absPath)) goFiles.push({ file, absPath });
+  }
+  if (!goFiles.length) return blocking;
+
+  const gofmtBin = findPathExecutable('gofmt');
+  if (gofmtBin) {
+    const res = await execFileAsync(gofmtBin, ['-l', '--', ...goFiles.map((g) => g.file)], { cwd: root, encoding: 'utf8', windowsHide: true });
+    if (res.error) {
+      const detail = (res.stderr.trim() || res.error.message).slice(0, 600);
+      blocking.push({ code: 'GOFMT_FAILED', message: `gofmt 检查失败: ${detail}`, hint: '检查 Go 语法和 gofmt 执行环境后重新预检。' });
+    }
+    const unformatted = `${res.stdout}\n`.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    for (const bad of unformatted) {
+      blocking.push({ code: 'GOFMT_UNFORMATTED', file: bad.replaceAll('\\', '/'), message: 'Go 文件未通过 gofmt 格式检查。', hint: '执行 gofmt -w 修复格式后重新预检。' });
+    }
+  }
+
+  const goBin = findPathExecutable('go');
+  if (goBin) {
+    const byModRoot = new Map();
+    for (const { absPath } of goFiles) {
+      const mod = findNearestFileUpward(absPath, root, 'go.mod');
+      if (!mod) continue;
+      const pkgRel = path.relative(mod.dir, path.dirname(absPath)).replaceAll('\\', '/');
+      const pkgSpec = pkgRel && pkgRel !== '.' ? `./${pkgRel}` : '.';
+      if (!byModRoot.has(mod.dir)) byModRoot.set(mod.dir, new Set());
+      byModRoot.get(mod.dir).add(pkgSpec);
+    }
+    for (const [modDir, pkgSet] of byModRoot.entries()) {
+      const pkgs = [...pkgSet].sort();
+      const vet = await execFileAsync(goBin, ['vet', ...pkgs], { cwd: modDir, encoding: 'utf8', windowsHide: true, timeout: STATIC_CHECK_TIMEOUT_MS });
+      if (vet.error) {
+        const detail = `${vet.stderr || vet.stdout || vet.error.message}`.trim().slice(0, 600);
+        blocking.push({ code: 'GO_VET_FAILED', file: pkgs[0], message: `go vet 静态检查失败: ${detail}`, hint: '修复 go vet 报告的静态问题后重新预检。' });
+      }
+    }
+  }
+  return blocking;
+}
+
+async function collectTsStaticIssuesAsync(workspace, files, outsideKeys) {
+  const blocking = [];
+  const root = path.resolve(workspace);
+  const tsConfigs = new Map();
+  for (const file of files) {
+    if (!/\.(?:ts|tsx)$/i.test(file)) continue;
+    const key = process.platform === 'win32' ? file.toLowerCase() : file;
+    if (outsideKeys.has(key)) continue;
+    const absPath = path.resolve(root, file);
+    if (!fileStat(absPath)) continue;
+    const cfg = findNearestFileUpward(absPath, root, 'tsconfig.json');
+    if (cfg && !tsConfigs.has(cfg.file)) tsConfigs.set(cfg.file, cfg.dir);
+  }
+  if (!tsConfigs.size) return blocking;
+
+  for (const [cfgFile, cfgDir] of tsConfigs.entries()) {
+    const binName = process.platform === 'win32' ? 'tsc.cmd' : 'tsc';
+    const localCandidates = [
+      path.join(cfgDir, 'node_modules', '.bin', binName),
+      path.join(root, 'node_modules', '.bin', binName),
+    ];
+    const tscBin = localCandidates.find((c) => fileStat(c)) || findPathExecutable('tsc');
+    if (!tscBin) continue;
+    const spec = buildWinCmdSpawn(tscBin, ['--noEmit', '-p', cfgFile]);
+    const res = await execFileAsync(spec.cmd, spec.args, { cwd: cfgDir, encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: spec.isWinCmd, timeout: STATIC_CHECK_TIMEOUT_MS });
+    if (res.error) {
+      const detail = `${res.stdout || res.stderr || res.error.message}`.trim().slice(0, 600);
+      blocking.push({ code: 'TS_TYPECHECK_FAILED', file: path.relative(root, cfgFile).replaceAll('\\', '/'), message: `TypeScript 类型检查失败: ${detail}`, hint: '修复 TypeScript 类型或契约错误后重新预检。' });
+    }
+  }
+  return blocking;
+}
+
 export async function runPreJudgeChecksAsync({ workspace, inspectSnapshot, requireVerifyLog = true } = {}) {
   const started = performance.now();
   const blocking = [];
@@ -303,11 +408,26 @@ export async function runPreJudgeChecksAsync({ workspace, inspectSnapshot, requi
     if (!outsideKeys.has(k) && ARTIFACT.test(file)) {
       advisory.push({ code: 'ARTIFACT_LEAK', file, message: 'Scope 内新增文件命中构建产物或临时文件特征。' });
     }
+    if (!outsideKeys.has(k) && /(?:^|\/)(?:utils|common|shared)\//i.test(file) && !TEST_FILE_RE.test(file)) {
+      advisory.push({ code: 'GENERIC_DIR_ADVISED', file, message: '新增源码位于 utils/common/shared 通用目录，请确认是否应按业务语义归位。' });
+    }
   }
   const general = collectGeneralStaticIssues(workspace, inspectSnapshot || {}, outsideKeys);
   blocking.push(...general.blocking);
   advisory.push(...general.advisory);
   for (const k of general.checkedPaths) checkedKeys.add(k);
+  if (workspace && inspectSnapshot) {
+    const allScopeFiles = collectPaths(
+      inspectSnapshot.in_scope, inspectSnapshot.changed_files,
+      inspectSnapshot.modified_files, inspectSnapshot.added_files,
+      inspectSnapshot.changes_since_baseline?.modified, inspectSnapshot.changes_since_baseline?.added
+    );
+    const [goBlocking, tsBlocking] = await Promise.all([
+      collectGoStaticIssuesAsync(workspace, allScopeFiles, outsideKeys),
+      collectTsStaticIssuesAsync(workspace, allScopeFiles, outsideKeys),
+    ]);
+    blocking.push(...goBlocking, ...tsBlocking);
+  }
   return {
     ok: blocking.length === 0,
     blocking_issues: blocking,

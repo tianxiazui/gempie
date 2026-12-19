@@ -38,7 +38,7 @@ function parseChangedFiles(value, snapshotOverride = undefined) {
 
 function parseCliArgs(argv) {
   const flags = {};
-  const bools = new Set(['serial', 'dry-run', 'no-fail-fast', 'help']);
+  const bools = new Set(['serial', 'dry-run', 'no-fail-fast', 'full', 'help']);
   for (let i = 2; i < argv.length; i++) {
     const t = argv[i];
     if (!t.startsWith('--')) continue;
@@ -490,14 +490,15 @@ async function main() {
   }
   const revision = currentRevision?.();
   let plan;
-  try { plan = detectVerifyPlan(targetDir, forceSerial, { changedFiles: flags.changedFiles, planPath: flags.planPath, planMode }); }
+  const effectiveChangedFiles = flags.full ? undefined : flags.changedFiles;
+  try { plan = detectVerifyPlan(targetDir, forceSerial, { changedFiles: effectiveChangedFiles, planPath: flags.planPath, planMode }); }
   catch (e) { if (!dryRun && logPath) fs.writeFileSync(logPath, `[VerifyGate] 验证计划无效\n${e.message}\n`, 'utf8'); throw e; }
   plan.revision = revision;
   const hasExecutableStep = plan.parallel_checks.length > 0 || plan.serial_steps.length > 0;
   const mode = plan.parallel_checks.length === 0 ? 'serial' : 'parallel';
   if (dryRun && hasExecutableStep) {
     process.stdout.write(JSON.stringify({
-      ok: true, action: 'dry-run', target_dir: targetDir, mode, plan_mode: plan.plan_mode, contract_source: plan.contract_source, plan_merged_count: plan.plan_merged_count, skipped_stacks: plan.skipped_stacks, timeout_sec: timeoutSec,
+      ok: true, action: 'dry-run', target_dir: targetDir, mode, full_mode: Boolean(flags.full), plan_mode: plan.plan_mode, contract_source: plan.contract_source, plan_merged_count: plan.plan_merged_count, skipped_stacks: plan.skipped_stacks, timeout_sec: timeoutSec,
       parallel_checks: plan.parallel_checks.map((s) => ({ stage: s.stage, command: formatStepCmd(s), skipped: Boolean(s.skipped), ...stepLocation(s, targetDir) })),
       serial_steps: plan.serial_steps.map((s) => ({ stage: s.stage, command: formatStepCmd(s), ...stepLocation(s, targetDir) })),
       skipped_steps: plan.skipped_steps.map((s) => ({ stage: s.stage, command: formatStepCmd(s), skipped: true, skip_reason: s.skip_reason, ...stepLocation(s, targetDir) })),

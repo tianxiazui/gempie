@@ -30,7 +30,7 @@ description: >-
 ```powershell
 node "$env:USERPROFILE\.gempie\scripts\run-verify.mjs" --task "<task_id>"
 ```
-（支持 `--serial` 强制全串行与 `--dry-run` 预览计划；Bash 下使用 `"$HOME/.gempie/scripts/run-verify.mjs"`）
+（支持 `--serial` 强制全串行、`--full` 强制忽略增量收窄跑全量、`--dry-run` 预览计划；Bash 下使用 `"$HOME/.gempie/scripts/run-verify.mjs"`）
 
 执行器为每个阶段记录阶段名、实际命令和耗时，例如 `--- [Test] npm run test (0ms) ---`。子进程输出的每行加两个空格缩进，实际退出码以顶格的 `ExitCode: n` 单独记录。
 

@@ -2,13 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { KIT_ROOT, makeTempDir, rmTempDir, runNode, writeFile } from './helpers/fixture.mjs';
+import { KIT_ROOT, createMockAppServerCodexBin, makeTempDir, rmTempDir, runNode, writeFile } from './helpers/fixture.mjs';
 import { AimdConcurrencyLimiter, PathLeaseTable } from '../scripts/dag-scheduler.mjs';
-import { applyStructuredEdits } from '../scripts/worker-runtime.mjs';
-import { parseJudgeEvidenceText } from '../scripts/harness-lib.mjs';
+import { MAX_JUDGE_CALLS, judgeBudgetId, parseJudgeEvidenceText } from '../scripts/harness-lib.mjs';
 
 const execute = promisify(execFile);
 const approved = [
@@ -26,51 +24,47 @@ async function fixture(context, validation = 'process.exit(0)', scope) {
   const names = ['Alpha', 'Beta'];
   const calls = [];
   const counters = { active: 0, peak: 0, decision: approved, requests: [] };
-  const server = http.createServer(async (request, response) => {
-    let body = '';
-    for await (const chunk of request) body += chunk;
-    const payload = JSON.parse(body);
-    counters.requests.push(payload);
-    const judge = Boolean(payload.tools);
-    const title = body.match(/# (Alpha|Beta|Gamma|Delta)\\n/);
-    calls.push(judge ? 'judge' : title?.[1] || 'fix');
+  const { codexBin } = await createMockAppServerCodexBin(context, root, async ({ threadStart, turnStart }) => {
+    const rawInput = turnStart?.input?.[0]?.text || '';
+    const judge = threadStart?.sandbox === 'read-only';
+    const title = rawInput.match(/# (Alpha|Beta|Gamma|Delta)\n/);
+    const workerTag = judge ? 'judge' : title?.[1] || 'fix';
+    counters.requests.push({
+      instructions: threadStart?.developerInstructions || '',
+      reasoning: { effort: turnStart?.effort || '' },
+      input: rawInput,
+      sandbox: threadStart?.sandbox || '',
+      isJudge: judge,
+    });
+    calls.push(workerTag);
     counters.peak = Math.max(counters.peak, ++counters.active);
     if (title?.[1] === 'Alpha') counters.onAlpha?.();
+    if (judge && counters.onJudge) await counters.onJudge();
     await new Promise((resolve) => setTimeout(resolve, 50));
     counters.active--;
     if (counters.failFix && !judge && !title) {
-      response.writeHead(400, { 'Content-Type': 'application/json' });
-      response.end(JSON.stringify({ error: { message: '模拟自动修复失败' } }));
-      return;
+      return { turnError: { message: '模拟自动修复失败' } };
     }
     if (counters.failAlpha && title?.[1] === 'Alpha') {
-      response.writeHead(400, { 'Content-Type': 'application/json' });
-      response.end(JSON.stringify({ error: { message: '模拟前置节点失败' } }));
-      return;
+      return { turnError: { message: '模拟前置节点失败' } };
     }
     if (counters.quotaBeta && title?.[1] === 'Beta') {
-      response.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0.01' });
-      response.end(JSON.stringify({ error: { message: '模拟额度耗尽' } }));
-      return;
+      return { rpcError: { code: 429, message: '模拟额度耗尽', data: { codexErrorInfo: 'usageLimitExceeded' } } };
     }
-    response.writeHead(200, { 'Content-Type': 'application/json' });
-    const edits = [{ path: `${title?.[1] || 'Alpha'}.${extension}`, content: `// 修改 ${calls.length}\n` }];
-    response.end(JSON.stringify({ id: 'local', status: 'completed', output: [{ type: 'message', content: [
-      { type: 'output_text', text: judge ? counters.decision : `\`\`\`json\n${JSON.stringify({ edits })}\n\`\`\`` },
-    ] }] }));
+    if (!judge) {
+      const targetName = `${title?.[1] || 'Alpha'}.${extension}`;
+      writeFile(path.join(workspace, targetName), `// 修改 ${calls.length}\n`);
+      return { text: `updated ${targetName}` };
+    }
+    return { text: counters.decision };
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => {
-    server.close();
-    rmTempDir(root);
-  });
+  context.after(() => rmTempDir(root));
   const env = {
     ...process.env, USERPROFILE: root, HOME: root, LOCALAPPDATA: path.join(root, 'local'),
     GEMPIE_HOME: path.join(root, 'control'), MAGPIE_DATA_DIR: path.join(root, 'data'),
-    GEMPIE_GATEWAY_URL: `http://127.0.0.1:${server.address().port}`,
-    CODEX_HOME: path.join(root, '.codex'), CODEX_BIN: process.execPath,
+    CODEX_HOME: path.join(root, '.codex'), CODEX_BIN: codexBin,
   };
-  for (const agent of ['fast-coder', 'auto-fixer', 'contract-checker', 'backend-code-reviewer', 'frontend-code-reviewer']) {
+  for (const agent of ['file-searcher', 'fast-coder', 'dev-worker', 'code-reviewer']) {
     writeFile(path.join(env.CODEX_HOME, 'agents', `${agent}.toml`), `model = "auto/gpt-6.2-sol"\ndeveloper_instructions = "角色正文 ${agent}"\n`);
   }
   const checks = path.join(root, 'checks');
@@ -95,7 +89,7 @@ async function fixture(context, validation = 'process.exit(0)', scope) {
   assert.ok(init.ok);
   const run = async (command, ...args) => {
     const result = await execute(process.execPath, [
-      path.join(KIT_ROOT, 'scripts/codex-worker.mjs'), command, '--task', init.task_id, '--channel', 'http', ...args,
+      path.join(KIT_ROOT, 'scripts/codex-worker.mjs'), command, '--task', init.task_id, '--channel', 'app-server', ...args,
     ], { env, timeout: 15000 }).catch((error) => error);
     assert.ok(result.stdout, result.stderr || result.message);
     const data = JSON.parse(result.stdout);
@@ -103,16 +97,64 @@ async function fixture(context, validation = 'process.exit(0)', scope) {
     return data;
   };
   const state = () => JSON.parse(fs.readFileSync(init.state_path));
-  return { root, workspace, calls, checks, dag, specs, run, state, counters, env };
+  return { root, workspace, calls, checks, dag, specs, run, state, counters, env, codexBin };
 }
 
-test('混合范围的完整评审同时使用前后端角色，两个报告均参与验收', async (context) => {
+test('混合范围的完整评审统一使用 code-reviewer 并采用 high 思考强度', async (context) => {
   const { counters, run, dag } = await fixture(context, undefined, 'Alpha.js,Beta.js,view.tsx');
   const result = await run('pipeline', '--dag', dag, '--tier', 'L2', '--auto-archive');
   assert.equal(result.archive?.phase, 'ACCEPTED', JSON.stringify(result));
-  assert.equal(result.judge.total_workers, 2);
-  assert.deepEqual(counters.requests.filter((request) => request.tools).map((request) => request.instructions).sort(),
-    ['角色正文 backend-code-reviewer', '角色正文 frontend-code-reviewer']);
+  assert.equal(result.judge.total_workers, 1);
+  const judgeRequests = counters.requests.filter((request) => request.isJudge);
+  assert.deepEqual(judgeRequests.map((request) => request.instructions), ['角色正文 code-reviewer']);
+  assert.equal(judgeRequests[0].reasoning?.effort, 'high');
+  assert.match(JSON.stringify(judgeRequests[0].input), /本次评审模式：L2 深度评审/);
+});
+
+test('流水线裁判额度耗尽后阻塞任务且不启动裁判', async (context) => {
+  const { env, state, run, calls, specs } = await fixture(context);
+  const file = path.join(env.GEMPIE_HOME, 'runtime', 'judge-budgets', judgeBudgetId(state()) + '.json');
+  writeFile(file, JSON.stringify({ used: MAX_JUDGE_CALLS }));
+  const result = await run('pipeline', '--specs', specs[0]);
+  assert.equal(result.code, 'JUDGE_BUDGET_EXHAUSTED', JSON.stringify(result));
+  assert.equal(state().phase, 'BLOCKED');
+  assert.ok(!calls.includes('judge'));
+});
+
+test('统一评审角色接收显式指定的快审模式', async (context) => {
+  const { counters, run, dag } = await fixture(context);
+  const result = await run('pipeline', '--dag', dag, '--tier', 'L2', '--judge-tier', 'fast');
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const judge = counters.requests.find((request) => request.isJudge);
+  assert.match(JSON.stringify(judge.input), /本次评审模式：L1 快审/);
+  assert.match(judge.input, /终端只读裁剪/);
+  assert.equal(judge.reasoning.effort, 'medium');
+});
+
+test('依赖节点按最终 Scope 预取上游刚写入的源码', async (context) => {
+  const { counters, run, dag, specs } = await fixture(context);
+  writeFile(specs[1], '# Alpha\n## Scope\n- `Beta.js`\n');
+  writeFile(dag, JSON.stringify({ nodes: [
+    { id: 'first', spec: specs[0] },
+    { id: 'second', spec: specs[1], deps: ['first'], scope: ['Alpha.js'] },
+  ] }));
+  const result = await run('pipeline', '--dag', dag, '--judge-tier', 'skip');
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const [first, second] = counters.requests;
+  assert.match(first.input, /initial/);
+  assert.match(second.input, /path="Alpha\.js"[\s\S]*修改 1/);
+  assert.doesNotMatch(second.input, /initial|path="Beta\.js"/);
+});
+
+test('快审遇到超出行数上限的差异时要求定向补查', async (context) => {
+  const { counters, run, specs, workspace } = await fixture(context);
+  counters.onAlpha = () => writeFile(path.join(workspace, 'Beta.js'), '// change\n'.repeat(150));
+  const result = await run('pipeline', '--specs', specs[0], '--judge-tier', 'fast');
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const judge = counters.requests.find(request => request.isJudge);
+  assert.match(judge.input, /省略 \d+ 行/);
+  assert.match(judge.input, /必须定向核对省略的变更/);
+  assert.doesNotMatch(judge.input, /终端只读裁剪/);
 });
 
 test('预演不执行，工作区错配、无效 DAG 与 Scope 冲突均提前拦截', async (context) => {
@@ -162,7 +204,7 @@ test('粗切片在派发前阻断，显式放行仍报告预警', async (context
       assert.equal(allowed.ok, true);
       assert.deepEqual(allowed.slice_warnings, denied.slice_warnings);
     }
-    writeFile(specs[0], '## Scope\n- `Alpha.js`\n- `Alpha.test.js`');
+    writeFile(specs[0], '## Scope\n- `a.js`\n- `a.test.js`');
     const warning = await run(action, '--spec-file', specs[0], '--dry-run');
     assert.equal(warning.ok, true);
     assert.equal(warning.slice_warnings[0].too_coarse, false);
@@ -198,12 +240,16 @@ test('六批施工共用一轮，裁判拒绝后重新评审并归档', async (c
   assert.equal(counters.peak, 1);
   assert.equal(state().attempt, 1);
   assert.equal((await run('gate', '--no-judge', '--auto-archive')).code, 'ARCHIVE_GATE_BLOCKED');
+  assert.equal(state().phase, 'FIX_REQUIRED');
+  assert.equal(state().attempt, 1);
   counters.decision = approved;
   const accepted = await run('gate', '--auto-archive');
   assert.equal(accepted.archive?.phase, 'ACCEPTED', JSON.stringify(accepted));
+  assert.equal(JSON.parse(fs.readFileSync(accepted.archive.archived_state, 'utf8')).attempt, 2);
   assert.ok(fs.existsSync(accepted.archive.archived_baseline));
   assert.match(counters.requests[0].instructions, /角色正文 fast-coder/);
-  assert.match(counters.requests[6].instructions, /角色正文 contract-checker/);
+  assert.match(counters.requests[6].instructions, /角色正文 code-reviewer/);
+  assert.equal(counters.requests[6].reasoning?.effort, 'medium');
   const rows = fs.readFileSync(path.join(root, 'control/runtime/logs/telemetry.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
   assert.deepEqual(rows.filter((row) => row.action === 'judge').map((row) => [row.exit_code, row.judge_passed]), [[0, false], [0, true]]);
   assert.ok(rows.filter((row) => row.action === 'parallel').every((row) => !Object.hasOwn(row, 'judge_passed')));
@@ -338,27 +384,33 @@ test('并发窗口保留唤醒名额，排队读锁完整释放', async () => {
   release();
   (await queued)();
   assert.equal(table.readers.size, 0);
+  assert.equal(table.waiters.length, 0);
   (await table.acquire(['src/a.js'], 'write'))();
 });
 
-test('多文件补丁在预检冲突或提交中断时保留所有原件', (context) => {
-  const root = makeTempDir('mhk-patch-');
-  context.after(() => rmTempDir(root));
-  const edits = ['first.js', 'second.js'].map((name) => {
-    writeFile(path.join(root, name), 'original');
-    return { path: name, content: 'updated' };
+test('dev-worker 受限于 4 文件与 8 KiB 切片阈值，precheck 静态拦截跳过冗余验证并触发自愈', async (context) => {
+  const { root, workspace, calls, checks, specs, run, counters } = await fixture(context);
+  const devSpec = path.join(root, 'dev-coarse.md');
+  writeFile(devSpec, '## Scope\n- `a.js`\n- `b.js`\n- `c.js`\n- `d.js`\n- `e.js`\n');
+  const denied = await run('pipeline', '--specs', `dev-worker:${devSpec}`, '--dry-run');
+  assert.equal(denied.code, 'SLICE_TOO_COARSE');
+  assert.equal(denied.slice_warnings[0].agent, 'dev-worker');
+  const allowed = await run('pipeline', '--specs', `dev-worker:${devSpec}`, '--dry-run', '--allow-coarse-slice');
+  assert.equal(allowed.ok, true);
+
+  // 第 1 次写入注入 syntax error，第 2 次自愈修正；首轮应在 precheck 直接拦截而不跑 verify checks
+  writeFile(specs[0], '# Alpha\n## Scope\n- `Alpha.js`\n');
+  let phaseWrite = 0;
+  const { codexBin: syntaxBin } = await createMockAppServerCodexBin(context, path.join(root, 'syntax-mock'), async ({ threadStart }) => {
+    if (threadStart?.sandbox === 'read-only') return { text: approved };
+    phaseWrite++;
+    writeFile(path.join(workspace, 'Alpha.js'), phaseWrite === 1 ? 'const broken = (;\n' : 'const fixed = 1;\n');
+    return { text: `write ${phaseWrite}` };
   });
-  assert.throws(() => applyStructuredEdits(root, [edits[0], { ...edits[1], expected_sha256: 'stale' }]), /CAS_CONFLICT/);
-  const rename = fs.renameSync;
-  const fault = context.mock.method(fs, 'renameSync', (source, target) => {
-    if (target === path.join(root, 'second.js')) throw new Error('注入提交故障');
-    return rename(source, target);
-  });
-  assert.throws(() => applyStructuredEdits(root, edits, ['*.js']), /注入提交故障/);
-  fault.mock.restore();
-  assert.deepEqual(fs.readdirSync(root).sort(), ['first.js', 'second.js']);
-  for (const edit of edits) assert.equal(fs.readFileSync(path.join(root, edit.path), 'utf8'), 'original');
-  assert.deepEqual(applyStructuredEdits(root, edits, ['*.js']), ['first.js', 'second.js']);
+  const res = await run('pipeline', '--specs', specs[0], '--codex-bin', syntaxBin, '--auto-archive');
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.fix_rounds, 1);
+  assert.equal(fs.readFileSync(checks, 'utf8'), 'x');
 });
 
 test('并行切片额度耗尽时保留已完成节点并以 USAGE_LIMIT_EXCEEDED 阻塞', async (context) => {
@@ -463,4 +515,139 @@ test('阻塞预检通过后、加锁前切换轮次，流水线捕获锁内令�
   assert.equal(latest.execution_token, current.execution_token);
   assert.equal(latest.phase, 'EXEC');
   assert.equal(latest.infra_failures, 0);
+});
+
+test('首轮裁判拒绝 IMPL_FIX 时任务进入 FIX_REQUIRED', async (context) => {
+  const { run, dag, counters, state } = await fixture(context);
+  counters.decision = '独立裁判结论: IMPL_FIX';
+  const result = await run('pipeline', '--dag', dag);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'JUDGE_FAILED', JSON.stringify(result));
+  const latest = state();
+  assert.equal(latest.attempt, 1);
+  assert.equal(latest.phase, 'FIX_REQUIRED');
+});
+
+function runRejectedJudge({ state, env }, attempt, drift = false) {
+  const child = runNode('--input-type=module', ['-', state().task_id, String(attempt), String(drift)], { env, input: `
+    import fs from 'node:fs';
+    import { execFileSync } from 'node:child_process';
+    import { runPipelineCore } from './scripts/dag-scheduler.mjs';
+    import { resolveTaskCore } from './scripts/harness-lib.mjs';
+
+    const [id, attempt, drift] = process.argv.slice(2);
+    const advance = () => execFileSync(process.execPath, [
+      'scripts/handoff.mjs', 'status', '--task', id, '--phase', 'EXEC', '--inc-attempt',
+    ]);
+    for (let round = 0; round < Number(attempt); round++) advance();
+    const { task } = resolveTaskCore({ task: id });
+    const readState = () => JSON.parse(fs.readFileSync(task.state_path));
+    let previous, current;
+    const result = await runPipelineCore({
+      task, tier: 'L0', judgeTier: 'fast', concurrencyCfg: { max_concurrent: 1 },
+      runVerifyFn: () => ({ ok: true, exit_code: 0 }),
+      runJudgeFn() {
+        previous = readState();
+        if (drift === 'true') {
+          advance();
+          current = readState();
+          return { ok: false, code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
+        }
+        return { ok: false, code: 'JUDGE_FAILED', exit_code: 2,
+          results: [{ judge_passed: false, output: '独立裁判结论: IMPL_FIX' }] };
+      },
+    });
+    console.log(JSON.stringify({ result, previous, current }));
+  ` });
+  assert.equal(child.status, 0, child.stderr);
+  const data = JSON.parse(child.stdout);
+  assert.ok(data.previous, '应执行 runJudgeFn');
+  assert.equal(data.previous.attempt, attempt);
+  assert.equal(data.previous.phase, 'EXEC');
+  return data;
+}
+
+test('第五轮达到 MAX_TASK_ATTEMPTS 后裁判仍拒绝，judge_failed 将任务收口为 BLOCKED', async (context) => {
+  const flow = await fixture(context);
+  const { result } = runRejectedJudge(flow, 5);
+  assert.equal(result.ok, false);
+  assert.equal(result.stage, 'judge_failed', JSON.stringify(result));
+  const latest = flow.state();
+  assert.equal(latest.attempt, 5);
+  assert.equal(latest.phase, 'BLOCKED');
+});
+
+test('裁判返回 JUDGE_REVISION_DRIFT 时保留新轮次的阶段和执行令牌', async (context) => {
+  const flow = await fixture(context);
+  const { result, previous, current } = runRejectedJudge(flow, 1, true);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.ok(current, '应在裁判返回前推进轮次');
+  assert.equal(current.attempt, previous.attempt + 1);
+  assert.equal(current.phase, 'EXEC');
+  assert.ok(current.execution_token);
+  assert.notEqual(current.execution_token, previous.execution_token);
+  const latest = flow.state();
+  assert.equal(latest.attempt, current.attempt);
+  assert.equal(latest.phase, current.phase);
+  assert.equal(latest.execution_token, current.execution_token);
+});
+
+test('同一任务并发裁判返回 JUDGE_IN_PROGRESS 时保持 EXEC，获锁裁判正常归档', async (context) => {
+  const { run, dag, counters, state, calls, env } = await fixture(context);
+  let notifyJudge, releaseJudge;
+  const judgeStarted = new Promise((resolve) => { notifyJudge = resolve; });
+  const judgeReleased = new Promise((resolve) => { releaseJudge = resolve; });
+  counters.onJudge = () => {
+    delete counters.onJudge;
+    notifyJudge();
+    return judgeReleased;
+  };
+
+  const pipeline = run('pipeline', '--dag', dag, '--auto-archive');
+  let accepted;
+  try {
+    await Promise.race([
+      judgeStarted,
+      pipeline.then((result) => assert.fail(`流水线在裁判请求前结束 ${JSON.stringify(result)}`)),
+    ]);
+    const live = state();
+    assert.equal(live.phase, 'EXEC');
+    const child = await execute(process.execPath, ['--input-type=module', '-e', `
+      import { execFile } from 'node:child_process';
+      import { promisify } from 'node:util';
+      import { runPipelineCore } from './scripts/dag-scheduler.mjs';
+      import { resolveTaskCore } from './scripts/harness-lib.mjs';
+
+      const execAsync = promisify(execFile);
+      const { task } = resolveTaskCore({ task: ${JSON.stringify(live.task_id)} });
+      const result = await runPipelineCore({
+        task, tier: 'L0', judgeTier: 'fast', concurrencyCfg: { max_concurrent: 1 },
+        runVerifyFn: () => ({ ok: true, exit_code: 0 }),
+        async runJudgeFn(current) {
+          const err = await execAsync(process.execPath, [
+            'scripts/codex-worker.mjs', 'judge', '--task', current.task_id, '--channel', 'app-server',
+          ]).catch((e) => e);
+          return JSON.parse(err.stdout);
+        },
+      });
+      console.log(JSON.stringify(result));
+    `], { env, cwd: KIT_ROOT, timeout: 15000 });
+    const concurrent = JSON.parse(child.stdout);
+    assert.equal(concurrent.ok, false, JSON.stringify(concurrent));
+    assert.equal(concurrent.stage, 'judge_failed', JSON.stringify(concurrent));
+    assert.equal(concurrent.code, 'JUDGE_IN_PROGRESS', JSON.stringify(concurrent));
+    assert.equal(concurrent.exit_code, 2);
+    assert.equal(state().phase, 'EXEC');
+    assert.equal(counters.active, 1);
+  } finally {
+    releaseJudge();
+    accepted = await pipeline;
+  }
+
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  assert.equal(accepted.archive?.phase, 'ACCEPTED', JSON.stringify(accepted));
+  assert.equal(calls.filter((call) => call === 'judge').length, 1);
+  const archived = JSON.parse(fs.readFileSync(accepted.archive.archived_state, 'utf8'));
+  assert.equal(archived.phase, 'ACCEPTED');
+  assert.ok(fs.existsSync(accepted.archive.archived_baseline));
 });

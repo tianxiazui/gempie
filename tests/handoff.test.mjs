@@ -442,6 +442,17 @@ function createHandoffWorkspace(t) {
   return { ws, app, handoff };
 }
 
+test('handoff: 第十三个文件超出预览范围时标记差异不完整', (context) => {
+  const { ws, handoff } = createHandoffWorkspace(context);
+  const files = Array.from({ length: 13 }, (_, index) => `new-${index}.js`);
+  const task = handoff('init', '--dir', ws, '--scope', files.join(','));
+  for (const file of files.slice(0, 12)) writeFile(path.join(ws, file), '// new\n');
+  const pack = () => handoff('review-pack', '--task', task.task_id, '--json');
+  assert.equal(pack().diff_complete, true);
+  writeFile(path.join(ws, files[12]), '// extra\n');
+  assert.equal(pack().diff_complete, false);
+});
+
 test('handoff: 空范围初始化后通过 scope-add 加入的文件在 review-pack 中显示真实差异', (t) => {
   const { ws, app, handoff } = createHandoffWorkspace(t);
   const task = handoff('init', '--dir', ws, '--title', '追加范围');
@@ -575,6 +586,21 @@ test('handoff: updateTaskStatus 拒绝错误的 expected-token', (t) => {
   assert.equal(fs.readFileSync(task.state_path, 'utf8'), before);
 });
 
+test('handoff: reject 使用锁内最新轮次决定 FIX_REQUIRED 或 BLOCKED', (t) => {
+  const root = makeTempDir('mhk-handoff-reject-');
+  t.after(() => rmTempDir(root));
+  const ws = path.join(root, 'ws');
+  const env = { GEMPIE_HOME: path.join(root, 'harness') };
+  writeFile(path.join(ws, 'app.js'), 'const value = 1;\n');
+  const init = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '打回轮次'], { env }).stdout);
+  runNode(HANDOFF, ['status', '--task', init.task_id, '--phase', 'EXEC'], { env });
+  const state = JSON.parse(fs.readFileSync(init.state_path, 'utf8'));
+  fs.writeFileSync(init.state_path, JSON.stringify({ ...state, attempt: 5 }));
+  const rejected = runNode(HANDOFF, ['reject', '--task', init.task_id, '--reason', '需要补充回归测试'], { env });
+  assert.equal(rejected.status, 0, rejected.stderr || rejected.stdout);
+  assert.equal(JSON.parse(rejected.stdout).phase, 'BLOCKED');
+});
+
 test('handoff: review-pack 屏蔽已跟踪和新增的敏感文件并保留普通文件差异', (t) => {
   const { ws, app, handoff } = createHandoffWorkspace(t);
   const tracked = path.join(ws, '.env');
@@ -604,4 +630,56 @@ test('handoff: review-pack 屏蔽已跟踪和新增的敏感文件并保留普�
   const appDiff = sections.find(section => section.startsWith('app.js\n'));
   assert.match(appDiff, /^```diff$/m);
   assert.match(appDiff, /^\+const value = 2;$/m);
+});
+
+function setHandoffTaskState(task, phase, attempt, minutesAgo) {
+  const state = JSON.parse(fs.readFileSync(task.state_path, 'utf8'));
+  const updated_at = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  writeFile(task.state_path, JSON.stringify({ ...state, phase, attempt, updated_at }));
+}
+
+test('handoff: init 同时替代待修复、达到尝试上限和超时的旧单并清理衍生文件', (t) => {
+  const { ws, handoff } = createHandoffWorkspace(t);
+  const init = slug => handoff('init', '--dir', ws, '--slug', slug);
+  const fix = init('fix');
+  const limit = init('limit');
+  const stale = init('stale');
+  setHandoffTaskState(fix, 'FIX_REQUIRED', 1, 1);
+  setHandoffTaskState(limit, 'EXEC', 5, 1);
+  setHandoffTaskState(stale, 'EXEC', 1, 16);
+
+  const tasks = [fix, limit, stale];
+  const active = path.dirname(fix.plan_path);
+  const archive = path.join(path.dirname(active), 'archive');
+  for (const { task_id } of tasks) {
+    writeFile(path.join(active, `${task_id}.dag.json`), '{}');
+    writeFile(path.join(active, `${task_id}-slices`, 'a.md'), '# Slice A\n');
+  }
+
+  const next = init('next');
+  assert.ok(Array.isArray(next.superseded_tasks), 'init 应返回 superseded_tasks 数组');
+  for (const { task_id } of tasks) {
+    assert.ok(next.superseded_tasks.includes(task_id), task_id);
+    const archived = JSON.parse(fs.readFileSync(path.join(archive, `${task_id}.state.json`), 'utf8'));
+    assert.equal(archived.task_id, task_id);
+    assert.equal(archived.phase, 'SUPERSEDED');
+    assert.equal(fs.existsSync(path.join(archive, `${task_id}.md`)), true, task_id);
+    for (const suffix of ['.md', '.state.json', '.dag.json', '-slices']) {
+      const file = path.join(active, task_id + suffix);
+      assert.equal(fs.existsSync(file), false, file);
+    }
+  }
+});
+
+test('handoff: init 保留一分钟前更新且未达到尝试上限的活跃 EXEC 单', (t) => {
+  const { ws, handoff } = createHandoffWorkspace(t);
+  const task = handoff('init', '--dir', ws, '--slug', 'running');
+  setHandoffTaskState(task, 'EXEC', 4, 1);
+
+  handoff('init', '--dir', ws, '--slug', 'next');
+  assert.equal(fs.existsSync(task.plan_path), true);
+  const state = JSON.parse(fs.readFileSync(task.state_path, 'utf8'));
+  assert.equal(state.task_id, task.task_id);
+  assert.equal(state.phase, 'EXEC');
+  assert.equal(state.attempt, 4);
 });

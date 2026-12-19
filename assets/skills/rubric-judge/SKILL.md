@@ -7,7 +7,7 @@ description: >-
 
 # 结构化裁判评分表（Rubric Judge）
 
-用于**只读裁判子代理**（`backend-code-reviewer`、`frontend-code-reviewer`、`frontend-visual-reviewer`）在独立上下文与异构模型下对改动进行客观打分。裁判**严禁修改任何业务代码**。
+用于**只读裁判子代理**（`code-reviewer`）在独立上下文与异构模型下对改动进行客观打分。裁判**严禁修改任何业务代码**。
 
 ## 4 维度打分细则（每项 1–5 分）
 

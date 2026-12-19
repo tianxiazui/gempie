@@ -20,10 +20,7 @@ if (major < 18 || (major === 18 && minor < 19)) {
   process.exit(1);
 }
 
-const requiredPresets = [
-  'file-searcher', 'system-architect', 'fast-coder', 'auto-fixer', 'backend-dev',
-  'frontend-dev', 'contract-checker', 'backend-code-reviewer', 'frontend-code-reviewer', 'frontend-visual-reviewer',
-];
+const requiredPresets = ['file-searcher', 'fast-coder', 'dev-worker', 'code-reviewer'];
 delete process.env.NODE_TEST_CONTEXT;
 const childEnv = { ...process.env, GEMPIE_HOME: CONTROL_ROOT };
 const childOptions = { encoding: 'utf8', windowsHide: true, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] };
@@ -101,7 +98,7 @@ for (const rel of [
   check(`操控目录 ${rel} 就位`, isExistingFile(path.join(CONTROL_ROOT, rel)));
 }
 
-console.log('\n=== 2. 配置、规则与 10 代理健康检查 ===');
+console.log('\n=== 2. 配置、规则与 4 代理健康检查 ===');
 const globalInstr = readUtf8(path.join(KIT_ROOT, 'assets', 'instructions', 'global-instructions.md')).trimEnd();
 const globalLines = globalInstr ? globalInstr.split(/\r?\n/).length : 0;
 check(`global-instructions.md 严守 <=60 行红线 (实际 ${globalLines} 行)`, globalLines <= 60);
@@ -145,7 +142,7 @@ console.log('\n=== 3. codex-worker.mjs probe & agents 实时探测 ===');
 try {
   const probeOut = workerReport('probe');
   const presets = probeOut.agent_presets;
-  check('codex-worker probe 成功探测 Codex CLI、10 预设及并发配置',
+  check('codex-worker probe 成功探测 Codex CLI、4 预设及并发配置',
     probeOut.ok && probeOut.codex_bin && probeOut.concurrency_config?.max_concurrent >= 1 &&
     Array.isArray(presets?.names) && presets.total === presets.names.length &&
     presets.healthy >= requiredPresets.length && requiredPresets.every((name) => presets.names.includes(name)));

@@ -9,6 +9,7 @@ import {
   normalizeDirKey,
   parseJudgeEvidenceText,
   ensureCodexAgentTomlModel,
+  extractJudgeBlockers,
   extractScopeEntries,
   fail as failCli,
   formatCompactTimestamp,
@@ -49,6 +50,8 @@ import {
   normalizeAgentIdentity,
   resolveAgentPreset,
   resolveEffectiveWorkerConfig,
+  resolveWorkerTimeoutSec,
+  buildScopePrefetchContext,
 } from './worker-runtime.mjs';
 import { executeWorkerPool, planWorkerBatches, runPipelineCore, validateWorkerPlans } from './dag-scheduler.mjs';
 
@@ -61,7 +64,7 @@ const BOOLEAN_FLAGS = new Set([
   'no-archive', 'auto-archive', 'no-subagents', 'no-cache', 'no-probe-cache', 'skip-git-check',
   'dry-run', 'ephemeral', 'persist-session', 'json', 'json-only', 'quiet', 'raw-spec',
   'allow-overlap', 'allow-coarse-slice', 'no-state', 'skip-precheck', 'strict-precheck',
-  'fast', 'only-failed-dimensions', 'turbo', 'auto-judge-spec', 'auto-fix', 'no-auto-fix', 'help',
+  'fast', 'only-failed-dimensions', 'turbo', 'auto-judge-spec', 'auto-fix', 'no-auto-fix', 'full', 'help',
 ]);
 const ARRAY_FLAGS = new Set(['image', 'spec']);
 
@@ -89,6 +92,16 @@ function resolveHandoffTask(flags, { optional = false, role = 'exec' } = {}) {
     failCli('WORKSPACE_MISMATCH', '派发目录与任务登记目录不一致。', {}, 2);
   }
   return res.task;
+}
+
+function parseOptionalTimeoutFlag(raw) {
+  if (raw === undefined) return undefined;
+  const text = String(raw).trim();
+  const n = Number(text);
+  if (!text || !Number.isFinite(n) || n < 0) {
+    failCli('INVALID_TIMEOUT', `无效的 --timeout 参数 (${raw})，必须为非负数字（秒）。`, {}, 2);
+  }
+  return n;
 }
 
 function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAttempt, codexHome, cfgTable, opts, actionName, tag }) {
@@ -119,14 +132,25 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     ? '[环境提示: 当前工作区无 .git，不要执行 git status/diff]\n'
     : '';
   const windowsHint = !opts.rawSpec && process.platform === 'win32'
-    ? '[环境提示: Windows PowerShell 5.1 禁用 Bash 花括号展开 {a,b}；沙箱内禁止读取主目录 .codex/.config；全量验证由外部 verify-gate 执行]\n'
+    ? '[环境提示: Windows PowerShell 5.1 禁用 Bash 花括号展开 {a,b}；沙箱内禁止读取主目录 .codex/.config；严禁多次单文件调用 Get-Content，需用单次命令或 rg 批量检索读取；全量验证由外部 verify-gate 执行]\n'
     : '';
   const rgHint = !opts.rawSpec && !hasRipgrepInstalled()
     ? '[环境提示: 本机未安装 rg (ripgrep)，检索代码请直接使用 git grep 或 PowerShell Select-String，不要调用 rg]\n'
     : '';
+  const pipelineHint = !opts.rawSpec && opts.pipelineMode && wCfg.logicalSandbox !== 'read-only'
+    ? '[流水线切片模式: 仅执行本切片 Scope 的最小定向检查（如单文件语法检查或受影响单包测试），禁止在单切片内运行全仓构建与全量 E2E 测试；全仓验证由汇总后 verify-gate 统一执行]\n'
+    : '';
+  const reviewMode = actionName === 'judge' && agentPreset?.name === 'code-reviewer'
+    ? (opts.fastJudge ? '[本次评审模式：L1 快审]' : '[本次评审模式：L2 深度评审]')
+    : '';
+  const scopeEntries = extractScopeEntries(specContent, workDir);
+  const prefetch = !opts.rawSpec && wCfg.logicalSandbox !== 'read-only';
+  const scopePrefetch = prefetch && !opts.deferPrefetch && scopeEntries.length > 0
+    ? buildScopePrefetchContext(workDir, scopeEntries)
+    : '';
   const promptInput = opts.rawSpec
     ? specContent
-    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${gitHint}${windowsHint}${rgHint}\n${specContent}`;
+    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${gitHint}${windowsHint}${rgHint}${pipelineHint}\n${specContent}${scopePrefetch ? `\n\n${scopePrefetch}` : ''}`;
 
   return {
     id: label,
@@ -134,7 +158,8 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     index: num,
     label,
     spec_file: item.specFile,
-    scope_entries: extractScopeEntries(specContent, workDir),
+    scope_entries: scopeEntries,
+    defer_prefetch: prefetch && Boolean(opts.deferPrefetch),
     agent_preset: agentPreset ? {
       name: agentPreset.name, model: agentPreset.model, healthy: agentPreset.healthy,
       developer_instructions: agentPreset.developer_instructions,
@@ -147,12 +172,17 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     service_tier: wCfg.configuredServiceTier,
     sandbox: wCfg.sandbox,
     logical_sandbox: wCfg.logicalSandbox,
+    timeout_sec: resolveWorkerTimeoutSec({
+      explicitTimeoutSec: opts.timeoutSec,
+      agentName: agentPreset?.name || '',
+      fastJudge: opts.fastJudge,
+    }),
     no_subagents: opts.noSubagents,
     require_git: opts.requireGit,
     ephemeral: opts.ephemeral,
     attempt_summary_file: attemptSummaryFile,
     attempt_run_log_file: attemptRunLogFile,
-    prompt_input: promptInput,
+    prompt_input: reviewMode ? `${reviewMode}\n${promptInput}` : promptInput,
   };
 }
 
@@ -264,6 +294,7 @@ async function runVerifyChild(task, extraFlags = {}) {
   const target = isExistingFile(script) ? script : fallbackScript;
   const args = [target, '--task', task.task_id];
   if (extraFlags.serial) args.push('--serial');
+  if (extraFlags.full) args.push('--full');
   return new Promise((resolve) => {
     execFile(process.execPath, args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
       let parsed = null;
@@ -286,15 +317,32 @@ async function executeAction(actionName, flags, boundTask = null) {
       codexHome,
       magpieDataDir: magpie.data_dir,
     });
-  } catch (e) { failCli('INVALID_MAX_CONCURRENT', e.message, {}, 2); }
+  } catch (e) { failCli(e.workflowCode || 'INVALID_MAX_CONCURRENT', e.message, {}, 2); }
 
   const task = boundTask || ((!flags['work-dir'] || flags.task || flags.dir) ? resolveHandoffTask(flags) : null);
   const workDir = resolveDisplayDir(flags['work-dir'] || task?.workspace || process.cwd());
   const parsedSpecs = parseParallelSpecs(flags);
-  if (parsedSpecs.length === 0 && task?.plan_path && isExistingFile(task.plan_path)) {
+  const fellBackToPlan = parsedSpecs.length === 0 && task?.plan_path && isExistingFile(task.plan_path);
+  if (fellBackToPlan) {
     parsedSpecs.push({ agentName: flags.agent || '', specFile: path.resolve(task.plan_path) });
   }
   if (parsedSpecs.length === 0) failCli('MISSING_SPEC_FILES', `${actionName} 模式必须提供 --specs 或 --spec-file。`, {}, 2);
+
+  if (actionName === 'rework' && fellBackToPlan && task && isExistingFile(task.judge_report_path)) {
+    const blockers = extractJudgeBlockers(readUtf8(task.judge_report_path));
+    if (blockers.length > 0) {
+      const reworkSpecPath = path.join(LOGS_DIR, `${task.task_id}-attempt-${task.attempt + 1}-rework-spec.md`);
+      const scopeLines = (task.scope?.length ? task.scope : extractScopeEntries(readUtf8(task.plan_path), workDir))
+        .map((entry) => `- \`${entry}\``);
+      writeUtf8(reworkSpecPath, [
+        `# ${task.task_id} 阻塞项定向修复`, '',
+        '## Scope', ...(scopeLines.length ? scopeLines : ['- `.`']), '',
+        '## 上轮裁判阻塞清单（逐条修复后核销）',
+        ...blockers.map((b, idx) => `${idx + 1}. ${b}`),
+      ].join('\n'));
+      parsedSpecs[0] = { agentName: flags.agent || 'fast-coder', specFile: reworkSpecPath };
+    }
+  }
 
   const specContents = parsedSpecs.map(({ specFile }) => {
     if (!isExistingFile(specFile)) failCli('SPEC_FILE_NOT_FOUND', `Spec 文件不存在: ${specFile}`, {}, 2);
@@ -313,11 +361,13 @@ async function executeAction(actionName, flags, boundTask = null) {
     serviceTier: typeof flags['service-tier'] === 'string' ? flags['service-tier'].trim() : '',
     sandbox: actionName === 'research' || actionName === 'judge' ? 'read-only' : (flags.sandbox || 'workspace-write'),
     noSubagents: Boolean(flags['no-subagents']),
-    requireGit: Boolean(flags['skip-git-check']) ? false : false,
+    requireGit: !Boolean(flags['skip-git-check']),
     ephemeral: resolveEphemeralFlag(flags),
     rawSpec: Boolean(flags['raw-spec']),
     noAutoPreset: Boolean(flags['no-auto-preset']),
     fastJudge: Boolean(flags.fast || flags.turbo),
+    pipelineMode: Boolean(flags['pipeline-mode']),
+    timeoutSec: parseOptionalTimeoutFlag(flags.timeout),
   };
 
   const workers = parsedSpecs.map((item, idx) => buildWorkerPlanItem({
@@ -351,7 +401,6 @@ async function executeAction(actionName, flags, boundTask = null) {
       configured_max_concurrent: concCfg.max_concurrent,
       max_concurrent_source: concCfg.max_concurrent_source,
       channel: concCfg.channel,
-      gateway_url: concCfg.gateway_url,
       workers,
       exit_code: 0,
     };
@@ -368,16 +417,16 @@ async function executeAction(actionName, flags, boundTask = null) {
     task,
     maxConcurrent: plan.max_concurrent,
     channel: concCfg.channel,
-    gatewayUrl: concCfg.gateway_url,
     codexBin,
     codexHome,
-    timeoutSec: Number(flags.timeout) || 900,
+    timeoutSec: parseOptionalTimeoutFlag(flags.timeout),
     stallTimeoutSec: Number(flags['stall-timeout']) || (flags.turbo ? 75 : 120),
     ttftTimeoutSec: Number(flags['ttft-timeout']) || (flags.turbo ? 45 : 60),
     quiet: Boolean(flags.quiet),
     actionName,
   });
 
+  if (poolOut.ok === false) return poolOut;
   const failed = poolOut.results.filter((r) => r.exit_code !== 0);
   const payload = {
     ...plan,
@@ -434,7 +483,7 @@ async function runLockedJudge(task, flags, request, before, lock) {
     return {
       ok: false,
       code: 'JUDGE_IMPL_FIX_LIMIT',
-      message: `当前轮次 (attempt ${task.attempt}) 已连续 ${sameAttemptImplFixCount} 次判定 IMPL_FIX，禁止继续在同轮零散点修后空转重审；请先通过 auto-fixer 或开启新 attempt 批量核销阻塞项后再复审。`,
+      message: `当前轮次 (attempt ${task.attempt}) 已连续 ${sameAttemptImplFixCount} 次判定 IMPL_FIX，禁止继续在同轮零散点修后空转重审；请先通过 fast-coder 或开启新 attempt 批量核销阻塞项后再复审。`,
       same_attempt_impl_fix_count: sameAttemptImplFixCount,
       exit_code: 2,
     };
@@ -445,8 +494,13 @@ async function runLockedJudge(task, flags, request, before, lock) {
     readUtf8(pack.review_pack_path),
     '独立评审以上实际变更与验证证据。输出独立裁判结论（PASS、IMPL_FIX、ARCH_MISMATCH 或 EVIDENCE_ONLY），',
     '并分别按 5 分制输出需求贴合与 Scope 纯净度、边界与异常完备性、架构契约一致性、可运行证据完整度，每项格式为 名称: N/5。',
+    !pack.diff_complete
+      ? '[评审包差异不完整] 必须定向核对省略的变更，禁止全仓扫描或读取敏感路径。无法核实的差异须列为证据缺口，不得判定 PASS。'
+      : (flags.fast || flags.turbo || flags['only-failed-dimensions'])
+      ? '[终端只读裁剪: 本次 Review Pack 已内联 Diff 与 verify 摘要，禁止调用终端命令扫描全仓，直接基于 Review Pack 裁决]'
+      : '',
     JUDGE_NO_EXTERNAL_SKILL_HINT,
-  ].join('\n');
+  ].filter(Boolean).join('\n');
   const isValidFailedVerdict = (text) => {
     const s = summarizeJudgeVerdicts([text]);
     return s.valid && !s.passed;
@@ -475,7 +529,8 @@ async function runLockedJudge(task, flags, request, before, lock) {
     return '';
   };
   const failedBodyByKey = new Map();
-  if (flags['only-failed-dimensions']) {
+  let onlyFailed = flags['only-failed-dimensions'];
+  if (onlyFailed) {
     const previousSummary = findPreviousFailedJudge();
     if (previousSummary) {
       const sec = splitJudgeReviewerSections(previousSummary);
@@ -516,13 +571,17 @@ async function runLockedJudge(task, flags, request, before, lock) {
             failedBodyByKey.set(`${reqAgentNorm}|${reqSpecKey}`, untagged[0].body);
           }
         }
-        if (nextSpecPairs.length === 0) {
+        if (nextSpecPairs.length > 0) {
+          delete request['spec-file'];
+          delete request.specs;
+          delete request.agent;
+          request.spec = nextSpecPairs;
+        } else if (flags['auto-only-failed']) {
+          onlyFailed = false;
+          request['only-failed-dimensions'] = false;
+        } else {
           return { ok: false, code: 'NO_MATCHING_FAILED_REVIEWERS', message: '历史失败裁判与当前请求规格无匹配项。', exit_code: 2 };
         }
-        delete request['spec-file'];
-        delete request.specs;
-        delete request.agent;
-        request.spec = nextSpecPairs;
       } else if (requestedPairs.length === 1) {
         request.reviewContext += `\n[增量复审模式: 仅复核上一轮裁判未达 4 分的维度、既定阻塞项与本次修复影响的维度，并按完整四维 5 分制格式输出全部四项评分及独立裁判结论]\n上轮裁决全文:\n${previousSummary}`;
       } else {
@@ -547,7 +606,7 @@ async function runLockedJudge(task, flags, request, before, lock) {
       judge_report_path: report,
       ok: false,
       exit_code: 3,
-      code: flags['only-failed-dimensions'] ? 'JUDGE_INCOMPLETE_VERDICT' : 'JUDGE_FAILED',
+      code: onlyFailed ? 'JUDGE_INCOMPLETE_VERDICT' : 'JUDGE_FAILED',
     };
   }
   const reviews = result.results.map((item, idx) => {
@@ -564,7 +623,7 @@ async function runLockedJudge(task, flags, request, before, lock) {
       judge_report_path: report,
       ok: false,
       exit_code: 3,
-      code: flags['only-failed-dimensions'] ? 'JUDGE_INCOMPLETE_VERDICT' : 'JUDGE_FAILED',
+      code: onlyFailed ? 'JUDGE_INCOMPLETE_VERDICT' : 'JUDGE_FAILED',
     };
   }
   const tmpReport = `${report}.${process.pid}.${Date.now()}.tmp`;
@@ -589,10 +648,12 @@ async function runLockedJudge(task, flags, request, before, lock) {
   if (commit.drifted) {
     return { ok: false, code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
   }
+  const blockers = !passed && summary.decision === 'IMPL_FIX' ? extractJudgeBlockers(finalReport) : [];
   return {
     ...result,
     judge_report_path: report,
     same_attempt_impl_fix_count: commit.nextCount,
+    ...(blockers.length ? { blockers } : {}),
     ok: passed,
     exit_code: passed ? 0 : 3,
     ...(!passed && { code: 'JUDGE_FAILED' }),
@@ -602,8 +663,12 @@ async function runLockedJudge(task, flags, request, before, lock) {
 async function runGate(flags) {
   let task = resolveHandoffTask(flags, { role: 'accept' });
   if (flags['dry-run']) return { action: 'gate-dry-run', task_id: task.task_id, verify: !flags['no-verify'], judge: !flags['no-judge'] };
-  if (!task.attempt_started_at && !flags['no-verify']) {
-    await updateTaskStatus({ task: task.task_id, phase: 'EXEC' });
+  const retryFix = task.phase === 'FIX_REQUIRED' && !flags['no-judge'];
+  if (!flags['no-verify'] && (!task.attempt_started_at || retryFix)) {
+    await updateTaskStatus({
+      task: task.task_id, phase: 'EXEC',
+      'expected-phase': task.phase, 'expected-token': task.execution_token,
+    });
     task = resolveHandoffTask({ task: task.task_id });
   }
   const verify = flags['no-verify'] ? { skipped: true } : await runVerifyChild(task, flags);
@@ -642,25 +707,25 @@ async function runGate(flags) {
   }
   const judge = flags['no-judge'] ? { skipped: true } : await runJudge(task, judgeFlags);
   if (judge.exit_code) return { ok: false, stage: 'judge', judge, exit_code: judge.exit_code };
-  const archive = flags['auto-archive'] ? archiveTaskCore({ task: task.task_id }) : undefined;
+  const archive = flags['auto-archive'] ? await archiveTaskCore({ task: task.task_id }) : undefined;
   return { action: 'gate', verify, judge, archive, ok: archive?.ok ?? true, exit_code: archive?.exit_code ?? 0, code: archive?.code };
 }
 
 function pipelineReviewers(task, judgeTier, override) {
   if (override) return { agent: override };
-  if (judgeTier === 'fast') return { agent: 'contract-checker' };
-  const frontend = task.scope.filter((entry) => /\.(?:jsx|tsx|vue|svelte|css|scss|html)$/i.test(entry));
-  if (!frontend.length) return { agent: 'backend-code-reviewer' };
-  if (frontend.length === task.scope.length) return { agent: 'frontend-code-reviewer' };
-  return { spec: ['backend-code-reviewer', 'frontend-code-reviewer'].map((agent) => `${agent}:${task.plan_path}`) };
+  return { agent: 'code-reviewer' };
 }
 
 async function cmdPipeline(flags) {
+  parseOptionalTimeoutFlag(flags.timeout);
   const task = resolveHandoffTask(flags);
   const magpie = probeMagpieCodex({ noCache: Boolean(flags['no-probe-cache']) });
   const codexHome = magpie.codex_home;
   const cfgTable = isExistingFile(path.join(codexHome, 'config.toml')) ? parseTomlTable(readUtf8(path.join(codexHome, 'config.toml'))) : null;
-  const concCfg = resolveConcurrencyConfig({ cliMaxConcurrent: flags['max-concurrent'], cliChannel: flags.channel, codexHome, magpieDataDir: magpie.data_dir });
+  let concCfg;
+  try {
+    concCfg = resolveConcurrencyConfig({ cliMaxConcurrent: flags['max-concurrent'], cliChannel: flags.channel, codexHome, magpieDataDir: magpie.data_dir });
+  } catch (e) { failCli(e.workflowCode || 'INVALID_MAX_CONCURRENT', e.message, {}, 2); }
   const dag = flags.dag === undefined ? {} : typeof flags.dag === 'string' && readJsonSafe(path.resolve(flags.dag), null);
   if (!dag || typeof dag !== 'object' || Array.isArray(dag)) failCli('INVALID_DAG_FILE', '无法读取有效的 DAG 对象。', {}, 2);
   const tier = String(flags.tier || dag.tier || 'L1').toUpperCase();
@@ -689,6 +754,10 @@ async function cmdPipeline(flags) {
       task: current.task_id, channel: flags.channel, 'codex-bin': flags['codex-bin'],
       ...pipelineReviewers(current, judgeTier, flags['judge-agent']),
       fast: judgeTier === 'fast',
+      ...(flags.timeout !== undefined ? { timeout: flags.timeout } : {}),
+      ...(flags['only-failed-dimensions'] === undefined && Number(current.attempt) >= 2
+        ? { 'only-failed-dimensions': true, 'auto-only-failed': true }
+        : { 'only-failed-dimensions': [true, 'true'].includes(flags['only-failed-dimensions']) }),
     }),
     concurrencyCfg: concCfg,
     codexBin,
@@ -702,7 +771,18 @@ async function cmdPipeline(flags) {
       nextAttempt: attempt,
       codexHome,
       cfgTable,
-      opts: { agent, model: flags.model || '', effort: flags['reasoning-effort'] || '', subagentEffort: flags['subagent-effort'] || '', serviceTier: flags['service-tier'] || '', sandbox: 'workspace-write', ephemeral: resolveEphemeralFlag(flags) },
+      opts: {
+        agent,
+        model: flags.model || '',
+        effort: flags['reasoning-effort'] || '',
+        subagentEffort: flags['subagent-effort'] || '',
+        serviceTier: flags['service-tier'] || '',
+        sandbox: 'workspace-write',
+        ephemeral: resolveEphemeralFlag(flags),
+        pipelineMode: true,
+        deferPrefetch: !flags['dry-run'],
+        timeoutSec: flags.timeout,
+      },
       actionName: 'parallel',
       tag: label.toLowerCase(),
     }),

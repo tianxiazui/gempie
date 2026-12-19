@@ -1,5 +1,36 @@
 # 修改记录
 
+## v1.3.0（2026 年 12 月 19 日）
+
+本版以 `17f143d` (`v1.2.0`) 为基础，发布包为 `Gempie-20261219.zip`。
+
+### 破坏性变更与通道收敛
+
+- 彻底移除直连 `http` 执行通道代码（`runDirectHttpWorker`、`applyStructuredEdits`、`inspectHttpWriteScope`、`resolveMagpieGatewayUrl` 与 `GEMPIE_GATEWAY_URL`）；`GEMPIE_CHANNEL` 仅允许 `auto`、`app-server`、`exec`，配置或请求 `http` 或非法值时统一抛出 `INVALID_CHANNEL`。
+- 全部节点收敛至原生 `codex.exe`（默认常驻 `app-server` 守护池，不可用时降级 `codex exec`）；`resolveNativeCodexClient` 从 `~/.config/magpie/client-shapes.json` 解析原生 Codex 客户端标识并注入 `app-server` `initialize` 握手，缺少 `codex` 可执行文件时明确抛出 `CODEX_BINARY_NOT_FOUND`。
+- 子代理矩阵由 10 个精简为 4 个：`file-searcher`（`auto/gpt-6.1-terra`）、`fast-coder`（`auto/gpt-6.3-astra`，兼任微切片实现与原地自愈）、`dev-worker`（`auto/gpt-6.3-astra`，深度开发）、`code-reviewer`（`auto/gpt-6.2-sol`，统一只读异构裁判，支持 `--fast` 快审与深度评审）。`apply-config.mjs` 部署时自动清理 8 个已退役子代理残留并兼容旧 10 角色快照升级与还原。
+
+### 性能、调度与质量闭环
+
+- 新增 `<scope_files>` 宿主预取（`buildScopePrefetchContext`，上限 2 文件 / 48 KiB，支持延迟至依赖节点完成时读取最新源码），并向子代理注入禁止重复逐文件 `Get-Content` 与流水线切片定向自检提示。
+- 新增 `dev-worker` 切片预算护栏（最多 4 文件 / 8 KiB，`fast-coder` 保持 2 文件 / 3 KiB），并按角色启用分层默认总超时（`resolveWorkerTimeoutSec`：`file-searcher` 与 `--fast` `code-reviewer` 为 `240s`，`fast-coder` 为 `300s`，`dev-worker` 与 L2 `code-reviewer` 为 `600s`），同时对非法或负数 `--timeout` 显式返回 `INVALID_TIMEOUT`（退出码 `2`）。
+- `pre-judge-check.mjs` 新增 Go（`gofmt -l --`、`go vet`）与 TypeScript（`tsc --noEmit`）增量静态预检（`go vet` 与 `tsc` 超时 `60s`）及 `GENERIC_DIR_ADVISED` 通用目录提示；流水线在 `precheck` 命中确定性静态阻断时跳过冗余重验证并直接进入 `fast-coder` 原地自愈。
+- `run-verify.mjs` 与 `codex-worker.mjs` 新增 `--full` 标志以强制忽略增量收窄执行全量验证；`handoff.mjs review-pack` 默认 diff 预览行数由 60 增至 120 并标记 `diff_complete` 与变更文件数。
+- 新增 `extractJudgeBlockers`，`rework` 回退至 `plan_path` 且存在失败裁判报告阻塞项时自动生成定向修复 Spec 并默认路由 `fast-coder`；返工第二轮默认向 `code-reviewer` 启用增量复审并附带上轮阻塞项，差异不完整时强制要求定向核对且不得判 `PASS`。
+
+### 安全授权、并发与执行器修复
+
+- 反重力原生 `PreToolUse` 钩子逐次校验 `conversationId` 与 `lastUserInput`，历史授权与压缩摘要不续授权；强化对只读文本命令重定向、破坏性 `git branch` 操作与弱测试断言替换的拦截。
+- 新增跨轮次及接力单共享的 12 次裁判调用累计上限（`reserveJudgeCalls` / `MAX_JUDGE_CALLS`），派发前原子预留并拦截损坏计数。
+- 统一 `app-server` 与 `exec` 通道的 429/配额退出码（`75`）和单次限流通知，避免重试层重复扣减 AIMD 窗口，并接通批次级限流回调；修复 `exec` 停滞检测时钟注入并忽略无效 stderr 噪声。
+- 将 Slim Codex 配置通过 `-c` 覆盖参数实际传入 `app-server` 与 `exec` 并显式传递 `CODEX_HOME`；并发获取同一 `app-server` 端点时去重复用（并在预热或懒启动失败时缓存空端点避免重复重试），退出时通过 Windows 进程树清理回收。
+- 修复 `--skip-git-check` 语义、DAG 首个根因保留，以及任务 `init`、`scope-add`、`reject`、`archive` 与索引写入的锁保护与原子替换；`judge_failed` 时按轮次与预算状态收口为 `FIX_REQUIRED` 或 `BLOCKED`。
+
+### 回归验证
+
+- 全量 `verify.ps1` 自检通过 `34/34` 项，11 个测试文件 `160/160` 用例通过（`fail 0`、`skipped 0`），`git diff --check` 通过。
+- 升级注意事项：如本机配置仍设置 `GEMPIE_CHANNEL=http` 或依赖旧 8 个子代理名称，需移除或迁移至 `auto`/`app-server`/`exec` 及 4 个新子代理名称。
+
 ## v1.2.0（2026 年 12 月 16 日）
 
 本版以 `3ebd888` (`v1.1.0`) 为基础，发布包为 `Gempie-20261216.zip`。

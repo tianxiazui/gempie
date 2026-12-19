@@ -7,6 +7,45 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
 export const MAX_TASK_ATTEMPTS = 5;
+export const MAX_JUDGE_CALLS = 12;
+
+export function judgeBudgetId(task) {
+  if (task.judge_budget_id === undefined && !task.parent_task_id) {
+    return crypto.createHash('sha256').update(JSON.stringify([task.workspace_key, task.task_id, task.created_at])).digest('hex');
+  }
+  if (typeof task.judge_budget_id !== 'string' || !/^[a-f0-9]{64}$/.test(task.judge_budget_id)) {
+    throw Object.assign(new Error('裁判预算标识损坏'), { workflowCode: 'INVALID_JUDGE_BUDGET' });
+  }
+  return task.judge_budget_id;
+}
+
+export async function reserveJudgeCalls(task, count) {
+  const file = path.join(getHarnessPaths().RUNTIME_DIR, 'judge-budgets', judgeBudgetId(task) + '.json');
+  return withKernelLock(file, () => {
+    let used;
+    try {
+      used = JSON.parse(readUtf8(file))?.used;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw Object.assign(new Error('裁判调用计数不可读取，停止派发'), { workflowCode: 'INVALID_JUDGE_BUDGET' });
+      used = 0;
+    }
+    if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(count) || count < 1) {
+      throw Object.assign(new Error('裁判调用计数无效，停止派发'), { workflowCode: 'INVALID_JUDGE_BUDGET' });
+    }
+    if (used + count > MAX_JUDGE_CALLS) {
+      return { ok: false, code: 'JUDGE_BUDGET_EXHAUSTED', exit_code: 2, used, requested: count, limit: MAX_JUDGE_CALLS,
+        message: `本次派发超出原任务与接力单共用的 ${MAX_JUDGE_CALLS} 次裁判上限，停止重试并交由人工裁决。` };
+    }
+    const temporary = file + '.' + randomUUID() + '.tmp';
+    try {
+      writeJson(temporary, { used: used + count });
+      fs.renameSync(temporary, file);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+    return { ok: true, used: used + count, limit: MAX_JUDGE_CALLS };
+  });
+}
 export const CLAUDE_MODEL_RE = /(?:claude-(?:opus|sonnet|haiku)|remote-magpie\/claude\/)/i;
 export const LUNA_MODEL_RE = /(?:^|\/)(?:gpt-6-luna|6luna|luna)(?:$|[/:_-])/i;
 export const DEFAULT_MAX_CONCURRENT = 10;
@@ -388,19 +427,7 @@ export function ensureTomlSectionKey(text, sectionName, keyName, defaultValue, {
   return { text: lines.join(eol), updated: true, value: String(defaultValue) };
 }
 
-export function resolveMagpieGatewayUrl(magpieDataDir = '') {
-  const envUrl = String(process.env.GEMPIE_GATEWAY_URL || '').trim();
-  if (envUrl) return envUrl.replace(/\/+$/, '');
-  const dataDir = process.env.MAGPIE_DATA_DIR?.trim() || String(magpieDataDir || '').trim() || path.join(os.homedir(), '.config', 'magpie');
-  const gw = readJsonSafe(path.join(dataDir, 'gateway.json'), null);
-  if (gw?.addr && typeof gw.addr === 'string') {
-    const addr = gw.addr.trim();
-    return /^https?:\/\//i.test(addr) ? addr.replace(/\/+$/, '') : `http://${addr}`;
-  }
-  return 'http://127.0.0.1:3425';
-}
-
-export function resolveConcurrencyConfig({ cliMaxConcurrent, cliChannel, codexHome, magpieDataDir } = {}) {
+export function resolveConcurrencyConfig({ cliMaxConcurrent, cliChannel, codexHome } = {}) {
   const home = codexHome || path.join(os.homedir(), '.codex');
   const cfgPath = path.join(home, 'config.toml');
   const cfgTable = isExistingFile(cfgPath) ? parseTomlTable(readUtf8(cfgPath)) : null;
@@ -426,13 +453,16 @@ export function resolveConcurrencyConfig({ cliMaxConcurrent, cliChannel, codexHo
     cfgTable?.getField('shell_environment_policy', 'set', 'GEMPIE_CHANNEL') ||
     'auto'
   ).trim().toLowerCase();
-  const channel = ['auto', 'http', 'app-server', 'exec'].includes(channelRaw) ? channelRaw : 'auto';
+  if (!['auto', 'app-server', 'exec'].includes(channelRaw)) {
+    throw Object.assign(new Error(`执行通道配置无效 (${channelRaw})，仅支持 auto | app-server | exec。`), {
+      workflowCode: 'INVALID_CHANNEL',
+    });
+  }
 
   return {
     max_concurrent: resolvedLimit.value,
     max_concurrent_source: resolvedLimit.source,
-    channel,
-    gateway_url: resolveMagpieGatewayUrl(magpieDataDir),
+    channel: channelRaw,
   };
 }
 
@@ -728,6 +758,27 @@ export function parseJudgeEvidenceText(text) {
   return { decisions, allPass, decision, scores, validCore };
 }
 
+export function extractJudgeBlockers(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const blockers = [];
+  let inSection = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^#{2,4}\s*阻塞问题与修复指令/.test(line)) { inSection = true; continue; }
+    if (inSection) {
+      if (/^(?:#{2,4}\s|\[\/裁判节点\]|独立裁判结论[:：])/.test(line)) { inSection = false; continue; }
+      if (/^(?:\d+\.\s+|[-*]\s+)/.test(line)) {
+        const cleaned = line.replace(/^(?:\d+\.\s+|[-*]\s+)/, '').trim();
+        if (cleaned) blockers.push(cleaned);
+      }
+      continue;
+    }
+    const inlineMatch = line.match(/^阻塞项[:：]\s*(.+)$/);
+    if (inlineMatch?.[1]?.trim()) blockers.push(inlineMatch[1].trim());
+  }
+  return [...new Set(blockers)];
+}
+
 export function loadIndex(indexPath) {
   const raw = readJsonSafe(indexPath, null);
   if (!raw || typeof raw !== 'object') return { latestTaskId: null, byWorkspace: {}, updated_at: null };
@@ -740,7 +791,14 @@ export function loadIndex(indexPath) {
 
 export function saveIndex(indexPath, index) {
   index.updated_at = new Date().toISOString();
-  writeJson(indexPath, index);
+  ensureDir(path.dirname(indexPath));
+  const tmpPath = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeJson(tmpPath, index);
+    fs.renameSync(tmpPath, indexPath);
+  } finally {
+    try { fs.rmSync(tmpPath, { force: true }); } catch {}
+  }
 }
 
 export function scanActiveTasks(activeDir, logsDir) {

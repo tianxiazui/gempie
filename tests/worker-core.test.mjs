@@ -2,109 +2,36 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { KIT_ROOT, createMockCodexBin, makeTempDir, rmTempDir, runNode, writeFile } from './helpers/fixture.mjs';
+import { KIT_ROOT, createMockAppServerCodexBin, createMockCodexBin, makeTempDir, rmTempDir, runNode, startLocalWsRpcServer, writeFile } from './helpers/fixture.mjs';
 import { runPreJudgeChecksAsync } from '../scripts/pre-judge-check.mjs';
-import { HTTP_WRITE_RESPONSE_FORMAT, acquireAppServerEndpoint, buildCodexArgs, buildChildEnvWithManagedBin, collectCodexDisableArgs, runAppServerWorker, runCodexStreaming, runDirectHttpWorker, selectExecutionChannel, shutdownActiveAppServers } from '../scripts/worker-runtime.mjs';
+import { acquireAppServerEndpoint, buildCodexArgs, buildChildEnvWithManagedBin, buildScopePrefetchContext, collectCodexDisableArgs, collectSlimCodexArgs, ensureSlimCodexConfig, resolveNativeCodexClient, resolveWorkerTimeoutSec, runAppServerWorker, runCodexStreaming, selectExecutionChannel, shutdownActiveAppServers } from '../scripts/worker-runtime.mjs';
 import { commitHardlinkOverlay, createHardlinkOverlay, executeWorkerPool } from '../scripts/dag-scheduler.mjs';
-import { resolveKernelLockEndpoint, splitJudgeReviewerSections } from '../scripts/harness-lib.mjs';
+import { MAX_JUDGE_CALLS, judgeBudgetId, extractJudgeBlockers, resolveConcurrencyConfig, resolveKernelLockEndpoint, splitJudgeReviewerSections } from '../scripts/harness-lib.mjs';
 
 const execFileAsync = promisify(execFile);
 const WORKER = path.join(KIT_ROOT, 'scripts', 'codex-worker.mjs');
 const HANDOFF = path.join(KIT_ROOT, 'scripts', 'handoff.mjs');
 
-test('HTTP 拒绝失败、未完成、空响应、工具耗尽和无效补丁，角色跨轮保留', async (context) => {
-  const root = makeTempDir('mhk-http-');
-  const target = path.join(root, 'target.js');
-  const summaryFile = path.join(root, 'summary.md');
-  writeFile(target, 'original');
-  const requests = [];
-  const replies = [];
-  const server = http.createServer(async (request, response) => {
-    let body = '';
-    for await (const chunk of request) body += chunk;
-    requests.push(JSON.parse(body));
-    response.end(JSON.stringify(replies.shift()));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => {
-    server.close();
-    rmTempDir(root);
-  });
-  const run = (...responses) => {
-    replies.push(...responses);
-    return runDirectHttpWorker({
-      gatewayUrl: `http://127.0.0.1:${server.address().port}`, model: 'luna', effort: 'max',
-      input: '本地测试', instructions: '角色正文', workDir: root, summaryFile,
-      runLogFile: path.join(root, 'run.log'), maxTurns: 2, allowedScope: ['target.js'],
-      sandbox: responses[0]?.output ? 'read-only' : 'workspace-write',
-    });
-  };
-  const patch = (content) => JSON.stringify({ edits: [{ path: 'target.js', content }] });
-  const completed = { status: 'completed', output_text: patch('updated') };
-  const tools = { status: 'completed', id: 'previous', output: [
-    { type: 'function_call', name: 'list_files', arguments: '{}', call_id: 'call' },
-  ] };
-  for (const response of [
-    { ...completed, status: 'failed' }, { ...completed, status: 'incomplete' },
-    { ...completed, error: { message: '失败' } }, { output_text: patch('updated') },
-    ...['', '  ', 'ok', '{"edits":[]}', '{"edits":[{}]}', '```json\n{\n```', patch('original')]
-      .map((output_text) => ({ status: 'completed', output_text })),
-  ]) {
-    const result = await run(response);
-    assert.notEqual(result.exit_code, 0, JSON.stringify(response));
-    assert.equal(fs.readFileSync(target, 'utf8'), 'original');
-    assert.equal(fs.existsSync(summaryFile), false);
-  }
-  await context.test('多个独立 JSON 代码块拒绝写入', async () => {
-    const blocks = ['first', 'second'].map((content) => '```json\n' + patch(content) + '\n```');
-    const result = await run({ ...completed, output_text: blocks.join('\n') });
-    assert.notEqual(result.exit_code, 0);
-    assert.match(result.summary, /HTTP 补丁包含多个 JSON 代码块/);
-    assert.equal(fs.readFileSync(target, 'utf8'), 'original');
-
-    const withPrefixedFence = ['```js\nconst a = 1;\n```', '```json\n' + patch('prefixed') + '\n```'].join('\n');
-    const prefixedRes = await run({ ...completed, output_text: withPrefixedFence });
-    assert.notEqual(prefixedRes.exit_code, 0);
-    assert.equal(fs.readFileSync(target, 'utf8'), 'original');
-
-    for (const trailingFence of ['  ```json\n' + patch('indented') + '\n  ```', '~~~json\n' + patch('tilde') + '\n~~~']) {
-      const mixed = ['```json\n' + patch('first') + '\n```', trailingFence].join('\n');
-      const mixedRes = await run({ ...completed, output_text: mixed });
-      assert.notEqual(mixedRes.exit_code, 0);
-      assert.equal(fs.readFileSync(target, 'utf8'), 'original');
-    }
-  });
-  assert.notEqual((await run({ status: 'completed', output: [] })).exit_code, 0);
-  const exhausted = await run(tools, tools);
-  assert.notEqual(exhausted.exit_code, 0);
-  assert.match(exhausted.summary, /轮次耗尽/);
-  assert.equal(fs.existsSync(summaryFile), false);
-  assert.equal((await run(tools, { status: 'completed', output_text: '已完成' })).exit_code, 0);
-  assert.equal(requests.at(-1).previous_response_id, 'previous');
-  assert.equal(requests.at(-1).instructions, '角色正文');
-  assert.equal((await run(completed)).exit_code, 0);
-  assert.equal(fs.readFileSync(target, 'utf8'), 'updated');
-  await context.test('完整写入包含 Markdown 代码块的文本', async () => {
-    for (const fence of ['```', '````']) {
-      const content = '```js\nconst x = 1;\n```\n' + fence.length;
-      const output_text = [fence + 'json', patch(content), fence].join('\r\n');
-      const result = await run({ ...completed, output_text });
-      assert.equal(result.exit_code, 0, result.summary);
-      assert.equal(fs.readFileSync(target, 'utf8'), content);
-    }
-  });
+test('禁止配置与请求 http 通道，resolveConcurrencyConfig 与 selectExecutionChannel 严格报错', (context) => {
+  const root = makeTempDir('mhk-no-http-');
+  const codexHome = path.join(root, 'codex');
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(codexHome, 'config.toml'), '[shell_environment_policy.set]\nGEMPIE_CHANNEL = "http"\n');
+  assert.throws(() => resolveConcurrencyConfig({ codexHome }), { workflowCode: 'INVALID_CHANNEL' });
+  assert.throws(() => resolveConcurrencyConfig({ cliChannel: 'http', codexHome }), { workflowCode: 'INVALID_CHANNEL' });
+  assert.throws(() => selectExecutionChannel({ channel: 'http' }), { workflowCode: 'INVALID_CHANNEL' });
+  assert.throws(() => selectExecutionChannel({ channel: 'unknown' }), { workflowCode: 'INVALID_CHANNEL' });
 });
 
 test('仅绑定模型的只读角色从 Magpie 恢复正文，并保持只读', (context) => {
   const root = makeTempDir('gempie-preset-');
   context.after(() => rmTempDir(root));
   const env = { GEMPIE_HOME: path.join(root, 'control'), CODEX_HOME: path.join(root, 'codex'), MAGPIE_LIBRARY_JSON: path.join(root, 'library.json') };
-  const name = 'backend-code-reviewer';
+  const name = 'code-reviewer';
   const model = 'auto/gpt-6.2-sol';
   writeFile(env.MAGPIE_LIBRARY_JSON, JSON.stringify({ subagents: [{ name, model, prompt: '独立审查正文' }] }));
   writeFile(path.join(env.CODEX_HOME, 'agents', `${name}.toml`), `model = "${model}"`);
@@ -316,65 +243,106 @@ test('pre-judge-check: 异步并发语法与硬编码密钥拦截', async () => 
   }
 });
 
-test('HTTP 可写节点自动注入 Scope 原文并在单轮内完成落盘', async (context) => {
-  const root = makeTempDir('mhk-http-write-');
-  const target = path.join(root, 'target.js');
-  const summaryFile = path.join(root, 'summary.md');
-  writeFile(target, 'export const v = 1;\n');
-
-  const requests = [];
-  const server = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    requests.push(JSON.parse(body));
-    res.end(JSON.stringify({
-      id: 'resp_1',
-      status: 'completed',
-      output_text: JSON.stringify({ edits: [{ path: 'target.js', content: 'export const v = 42;\n' }] }),
-    }));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => {
-    server.close();
-    rmTempDir(root);
-  });
-
-  const res = await runDirectHttpWorker({
-    gatewayUrl: `http://127.0.0.1:${server.address().port}`,
-    model: 'auto/gpt-6.3-astra',
-    effort: 'medium',
-    input: '更新 target.js',
-    instructions: '角色指令',
-    workDir: root,
-    summaryFile,
-    runLogFile: path.join(root, 'run.log'),
-    sandbox: 'workspace-write',
-    allowedScope: ['target.js'],
-    maxTurns: 4,
-  });
-  assert.equal(res.exit_code, 0, res.summary);
-  assert.equal(requests.length, 1);
-  assert.match(requests[0].input, /<scope_files>/);
-  assert.match(requests[0].input, /export const v = 1;/);
-  assert.match(requests[0].input, /sha256="[a-f0-9]{64}"/);
-  assert.equal(requests[0].tools, undefined);
-  assert.equal(fs.readFileSync(target, 'utf8'), 'export const v = 42;\n');
+test('故障注入：无 go.mod 时 gofmt 非零退出仍阻断预检', (context) => {
+  const root = makeTempDir('mhk-gofmt-');
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(root, 'broken.go'), 'package main\nfunc broken(\n');
+  const bin = path.join(root, process.platform === 'win32' ? 'gofmt.exe' : 'gofmt');
+  fs.copyFileSync(process.execPath, bin);
+  const child = runNode('--input-type=module', ['-e', `
+    import { runPreJudgeChecksAsync } from './scripts/pre-judge-check.mjs';
+    process.env.PATH = process.argv[1];
+    const result = await runPreJudgeChecksAsync({
+      workspace: process.argv[1], requireVerifyLog: false,
+      inspectSnapshot: { added_files: ['broken.go'] },
+    });
+    console.log(JSON.stringify(result));
+  `, root]);
+  assert.equal(child.status, 0, child.stderr);
+  const result = JSON.parse(child.stdout);
+  assert.equal(result.ok, false);
+  assert.match(result.blocking_issues.find(issue => issue.code === 'GOFMT_FAILED')?.message, /gofmt 检查失败: .+/);
 });
 
-test('selectExecutionChannel 按 Scope 规模智能分流，buildCodexArgs 隔离 --remote 参数', (context) => {
+test('预取在读取前检查剩余字节和文件数量', (context) => {
+  const root = makeTempDir('mhk-budget-');
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(root, 'first.js'), '123');
+  writeFile(path.join(root, 'second.js'), '456');
+  const reads = context.mock.method(fs, 'readFileSync');
+  for (const options of [{ maxTotalBytes: 5 }, { maxFiles: 1 }]) {
+    assert.equal(buildScopePrefetchContext(root, ['first.js', 'second.js'], options), '');
+  }
+  assert.deepEqual(reads.mock.calls.map(call => path.basename(call.arguments[0])), ['first.js', 'first.js']);
+});
+
+test('Scope 上下文预取在安全边界内内联源码并在并行干跑注入，分级超时按角色生效', (context) => {
+  const root = makeTempDir('mhk-prefetch-');
+  const outside = makeTempDir('mhk-outside-');
+  const controlDir = path.join(root, 'control');
+  const codexHome = path.join(root, 'codex');
+  context.after(() => {
+    rmTempDir(root);
+    rmTempDir(outside);
+  });
+
+  writeFile(path.join(root, 'target.js'), 'export const v = 1;\n');
+  writeFile(path.join(root, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
+  writeFile(path.join(root, 'huge.js'), 'x'.repeat(50 * 1024));
+  writeFile(path.join(outside, 'secret.txt'), 'top-secret');
+  let symlinkCreated = false;
+  try { fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(root, 'link.txt'), 'file'); symlinkCreated = true; } catch {}
+
+  const prefetched = buildScopePrefetchContext(root, ['target.js', 'newfile.js']);
+  assert.match(prefetched, /<scope_files>/);
+  assert.match(prefetched, /path="target\.js" status="existing"/);
+  assert.match(prefetched, /path="newfile\.js" status="new"/);
+  assert.equal(buildScopePrefetchContext(root, ['bin.dat']), '');
+  assert.equal(buildScopePrefetchContext(root, ['huge.js']), '');
+  assert.equal(buildScopePrefetchContext(root, ['*.js']), '');
+  assert.equal(buildScopePrefetchContext(root, ['../secret.txt']), '');
+  if (symlinkCreated) assert.equal(buildScopePrefetchContext(root, ['link.txt']), '');
+
+  writeFile(path.join(codexHome, 'agents', 'fast-coder.toml'), 'model = "auto/gpt-6.3-astra"\n');
+  writeFile(path.join(codexHome, 'agents', 'dev-worker.toml'), 'model = "auto/gpt-6.3-astra"\n');
+  writeFile(path.join(codexHome, 'agents', 'file-searcher.toml'), 'model = "auto/gpt-6.1-terra"\n');
+  writeFile(path.join(codexHome, 'agents', 'code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
+  const spec = path.join(root, 'spec.md');
+  writeFile(spec, '## Scope\n- `target.js`\n\n修改常量为 42\n');
+  const env = { GEMPIE_HOME: controlDir, CODEX_HOME: codexHome };
+
+  const dry = JSON.parse(runNode(WORKER, ['parallel', '--work-dir', root, '--agent', 'fast-coder', '--spec-file', spec, '--dry-run'], { env }).stdout);
+  assert.match(dry.workers[0].prompt_input, /<scope_files>[\s\S]*export const v = 1;/);
+  assert.equal(dry.workers[0].timeout_sec, 300);
+
+  const devDry = JSON.parse(runNode(WORKER, ['parallel', '--work-dir', root, '--agent', 'dev-worker', '--spec-file', spec, '--dry-run'], { env }).stdout);
+  assert.equal(devDry.workers[0].timeout_sec, 600);
+
+  const resDry = JSON.parse(runNode(WORKER, ['research', '--work-dir', root, '--spec-file', spec, '--dry-run'], { env }).stdout);
+  assert.equal(resDry.workers[0].timeout_sec, 240);
+  assert.doesNotMatch(resDry.workers[0].prompt_input, /<scope_files>/);
+
+  const overrideDry = JSON.parse(runNode(WORKER, ['parallel', '--work-dir', root, '--agent', 'fast-coder', '--spec-file', spec, '--timeout', '120', '--dry-run'], { env }).stdout);
+  assert.equal(overrideDry.workers[0].timeout_sec, 120);
+
+  assert.equal(resolveWorkerTimeoutSec({ agentName: 'file-searcher' }), 240);
+  assert.equal(resolveWorkerTimeoutSec({ agentName: 'code-reviewer', fastJudge: true }), 240);
+  assert.equal(resolveWorkerTimeoutSec({ agentName: 'fast-coder' }), 300);
+  assert.equal(resolveWorkerTimeoutSec({ agentName: 'dev-worker' }), 600);
+  assert.equal(resolveWorkerTimeoutSec({ agentName: 'code-reviewer', fastJudge: false }), 600);
+  assert.equal(resolveWorkerTimeoutSec({ explicitTimeoutSec: 45, agentName: 'fast-coder' }), 45);
+});
+
+test('selectExecutionChannel 全部收敛为原生 Codex 通道，buildCodexArgs 隔离 --remote 参数', (context) => {
   const root = makeTempDir('mhk-chan-');
   context.after(() => rmTempDir(root));
-  writeFile(path.join(root, 'small.js'), 'const a = 1;\n');
-  writeFile(path.join(root, 'b.js'), 'const b = 2;\n');
-  writeFile(path.join(root, 'c.js'), 'const c = 3;\n');
-  writeFile(path.join(root, 'huge.js'), 'x'.repeat(50 * 1024));
 
-  assert.equal(selectExecutionChannel({ channel: 'auto', sandbox: 'workspace-write', agentName: 'fast-coder', workDir: root, scopeEntries: ['small.js'] }), 'http');
-  assert.equal(selectExecutionChannel({ channel: 'auto', sandbox: 'workspace-write', agentName: 'fast-coder', workDir: root, scopeEntries: [] }), 'app-server');
-  assert.equal(selectExecutionChannel({ channel: 'auto', sandbox: 'workspace-write', agentName: 'fast-coder', workDir: root, scopeEntries: ['src/*.js'] }), 'app-server');
-  assert.equal(selectExecutionChannel({ channel: 'auto', sandbox: 'workspace-write', agentName: 'fast-coder', workDir: root, scopeEntries: ['small.js', 'b.js', 'c.js'] }), 'app-server');
-  assert.equal(selectExecutionChannel({ channel: 'auto', sandbox: 'workspace-write', agentName: 'fast-coder', workDir: root, scopeEntries: ['huge.js'] }), 'app-server');
-  assert.equal(selectExecutionChannel({ channel: 'http', sandbox: 'workspace-write', agentName: 'fast-coder', workDir: root, scopeEntries: ['huge.js'] }), 'http');
+  assert.equal(selectExecutionChannel({ channel: 'auto' }), 'app-server');
+  assert.equal(selectExecutionChannel({ channel: 'auto', codexInfo: { is_override: false } }), 'app-server');
+  assert.equal(selectExecutionChannel({ channel: 'auto', codexInfo: { is_override: true } }), 'exec');
+  assert.equal(selectExecutionChannel({ channel: 'app-server', codexInfo: { is_override: true } }), 'app-server');
+  assert.equal(selectExecutionChannel({ channel: 'exec' }), 'exec');
+  assert.throws(() => selectExecutionChannel({ channel: 'http' }), { workflowCode: 'INVALID_CHANNEL' });
 
   const remoteArgs = buildCodexArgs({
     workDir: root,
@@ -401,6 +369,7 @@ test('selectExecutionChannel 按 Scope 规模智能分流，buildCodexArgs 隔�
   const localArgs = buildCodexArgs({
     workDir: root,
     sandbox: 'workspace-write',
+    requireGit: true,
     model: 'auto/gpt-6.3-astra',
     effortForCli: 'medium',
     summaryFile: path.join(root, 's.md'),
@@ -408,10 +377,18 @@ test('selectExecutionChannel 按 Scope 规模智能分流，buildCodexArgs 隔�
   assert.ok(localArgs.includes('--cd'));
   assert.ok(localArgs.includes('--sandbox'));
   assert.ok(localArgs.includes('--ephemeral'));
+  assert.ok(!localArgs.includes('--skip-git-repo-check'));
+  const skippedGitArgs = buildCodexArgs({
+    workDir: root,
+    sandbox: 'workspace-write',
+    requireGit: false,
+    summaryFile: path.join(root, 's.md'),
+  });
+  assert.ok(skippedGitArgs.includes('--skip-git-repo-check'));
 });
 
-test('executeWorkerPool 在 auto 模式下可写 HTTP 补丁无效时自动兜底 CLI 且隔离遥测', async (context) => {
-  const root = makeTempDir('mhk-http-fallback-');
+test('executeWorkerPool 缺少 codexBin 显式报错，且 app-server 失败时优雅降级 exec 并隔离遥测', async (context) => {
+  const root = makeTempDir('mhk-cli-fallback-');
   const target = path.join(root, 'target.js');
   const controlDir = path.join(root, 'control');
   const prodTelemetry = path.join(os.homedir(), '.gempie', 'runtime', 'logs', 'telemetry.jsonl');
@@ -420,17 +397,15 @@ test('executeWorkerPool 在 auto 模式下可写 HTTP 补丁无效时自动兜�
   process.env.GEMPIE_HOME = controlDir;
   writeFile(target, 'before\n');
 
-  let httpCalls = 0;
-  const server = http.createServer((_req, res) => {
-    httpCalls++;
-    res.end(JSON.stringify({ status: 'completed', output_text: 'not valid json patch' }));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-
   const cliMarker = path.join(root, 'cli-runs.txt');
+  const appMarker = path.join(root, 'app-runs.txt');
   const mockBin = createMockCodexBin(root, `
     import fs from 'node:fs';
     import path from 'node:path';
+    if (process.argv.includes('app-server')) {
+      fs.appendFileSync(${JSON.stringify(appMarker)}, '1\\n');
+      process.exit(1);
+    }
     fs.appendFileSync(${JSON.stringify(cliMarker)}, '1\\n');
     const outIdx = process.argv.indexOf('--output-last-message');
     const summaryPath = outIdx >= 0 ? process.argv[outIdx + 1] : '';
@@ -441,43 +416,48 @@ test('executeWorkerPool 在 auto 模式下可写 HTTP 补丁无效时自动兜�
   context.after(() => {
     if (prevGempieHome === undefined) delete process.env.GEMPIE_HOME;
     else process.env.GEMPIE_HOME = prevGempieHome;
-    server.close();
     rmTempDir(root);
   });
 
+  const baseWorker = {
+    id: 'W1',
+    label: 'W1',
+    deps: [],
+    agent_preset: { name: 'fast-coder', developer_instructions: '修复' },
+    effective_model: 'auto/gpt-6.3-astra',
+    model_for_cli: 'auto/gpt-6.3-astra',
+    effective_effort: 'medium',
+    effective_subagent_effort: 'medium',
+    service_tier: '',
+    logical_sandbox: 'workspace-write',
+    sandbox: 'workspace-write',
+    scope_entries: ['target.js'],
+    prompt_input: '修改 target.js',
+    spec_file: path.join(root, 'spec.md'),
+    attempt_summary_file: path.join(root, 'summary.md'),
+    attempt_run_log_file: path.join(root, 'run.log'),
+    require_git: false,
+    ephemeral: true,
+    no_subagents: true,
+    channel: 'auto',
+  };
+
+  await assert.rejects(
+    () => executeWorkerPool({ workers: [baseWorker], workDir: root, codexBin: null, quiet: true }),
+    { workflowCode: 'CODEX_BINARY_NOT_FOUND' }
+  );
+
   const out = await executeWorkerPool({
-    workers: [{
-      id: 'W1',
-      label: 'W1',
-      deps: [],
-      agent_preset: { name: 'fast-coder', developer_instructions: '修复' },
-      effective_model: 'auto/gpt-6.3-astra',
-      model_for_cli: 'auto/gpt-6.3-astra',
-      effective_effort: 'medium',
-      effective_subagent_effort: 'medium',
-      service_tier: '',
-      logical_sandbox: 'workspace-write',
-      sandbox: 'workspace-write',
-      scope_entries: ['target.js'],
-      prompt_input: '修改 target.js',
-      spec_file: path.join(root, 'spec.md'),
-      attempt_summary_file: path.join(root, 'summary.md'),
-      attempt_run_log_file: path.join(root, 'run.log'),
-      require_git: false,
-      ephemeral: true,
-      no_subagents: true,
-      channel: 'auto',
-    }],
+    workers: [baseWorker],
     workDir: root,
     maxConcurrent: 2,
     channel: 'auto',
-    gatewayUrl: `http://127.0.0.1:${server.address().port}`,
     codexBin: { bin: mockBin, is_override: false },
     codexHome: path.join(root, '.codex'),
     quiet: true,
   });
 
-  assert.equal(httpCalls, 1);
+  assert.equal(fs.readFileSync(appMarker, 'utf8').trim().split(/\r?\n/).length, 1);
   assert.equal(fs.readFileSync(cliMarker, 'utf8').trim().split(/\r?\n/).length, 1);
   assert.equal(out.results[0].exit_code, 0);
   assert.equal(out.results[0].channel, 'exec');
@@ -487,79 +467,8 @@ test('executeWorkerPool 在 auto 模式下可写 HTTP 补丁无效时自动兜�
   assert.equal(prodAfter, prodBefore);
 });
 
-test('只读 HTTP 默认 16 轮与收敛提示、read_range 400 行上限及路径越界防护', async (context) => {
-  const root = makeTempDir('mhk-ro-http-');
-  const outside = makeTempDir('mhk-outside-');
-  const longLines = Array.from({ length: 500 }, (_, i) => `line-${i + 1}`).join('\n');
-  writeFile(path.join(root, 'big.txt'), longLines);
-  writeFile(path.join(outside, 'secret.txt'), 'top-secret');
-  let symlinkCreated = false;
-  try {
-    fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(root, 'link.txt'), 'file');
-    symlinkCreated = true;
-  } catch {}
-
-  let turn = 0;
-  const requests = [];
-  const server = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const payload = JSON.parse(body);
-    requests.push(payload);
-    turn++;
-    if (turn === 1) {
-      res.end(JSON.stringify({
-        id: 'r1', status: 'completed',
-        output: [{ type: 'function_call', name: 'read_range', call_id: 'c1', arguments: JSON.stringify({ path: 'big.txt', start_line: 1, end_line: 500 }) }],
-      }));
-      return;
-    }
-    if (turn === 2 && symlinkCreated) {
-      res.end(JSON.stringify({
-        id: 'r2', status: 'completed',
-        output: [{ type: 'function_call', name: 'read_range', call_id: 'c2', arguments: JSON.stringify({ path: 'link.txt', start_line: 1, end_line: 10 }) }],
-      }));
-      return;
-    }
-    if (turn < 16) {
-      res.end(JSON.stringify({
-        id: `r${turn}`, status: 'completed',
-        output: [{ type: 'function_call', name: 'list_files', call_id: `c${turn}`, arguments: '{}' }],
-      }));
-      return;
-    }
-    res.end(JSON.stringify({ id: `r${turn}`, status: 'completed', output_text: '只读收敛完成' }));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => {
-    server.close();
-    rmTempDir(root);
-    rmTempDir(outside);
-  });
-
-  const res = await runDirectHttpWorker({
-    gatewayUrl: `http://127.0.0.1:${server.address().port}`,
-    model: 'auto/gpt-6.2-sol',
-    effort: 'medium',
-    input: '检查大文件',
-    workDir: root,
-    summaryFile: path.join(root, 'summary.md'),
-    runLogFile: path.join(root, 'run.log'),
-    sandbox: 'read-only',
-  });
-  assert.equal(res.exit_code, 0, res.summary);
-  assert.equal(requests.length, 16);
-  const firstRead = JSON.parse(requests[1].input[0].output);
-  assert.equal(firstRead.end_line, 400);
-  if (symlinkCreated) {
-    const linkRead = JSON.parse(requests[2].input[0].output);
-    assert.match(linkRead.error, /路径越界/);
-  }
-  assert.ok(requests[15].input.some((item) => item.role === 'user' && /剩余最后 1 轮/.test(item.content)));
-});
-
-test('auto 模式下只读 HTTP 异常（含网络拒绝、超时、轮次耗尽）仅降级 CLI 一次，显式 http 不降级', async (context) => {
-  const root = makeTempDir('mhk-ro-fallback-');
+test('auto 模式下只读角色直连原生 app-server 守护池并在握手失败时降级 CLI', async (context) => {
+  const root = makeTempDir('mhk-ro-native-');
   const controlDir = path.join(root, 'control');
   const prevGempieHome = process.env.GEMPIE_HOME;
   process.env.GEMPIE_HOME = controlDir;
@@ -574,30 +483,16 @@ test('auto 模式下只读 HTTP 异常（含网络拒绝、超时、轮次耗尽
     if (outIdx >= 0) fs.writeFileSync(process.argv[outIdx + 1], 'cli-ro-ok');
     console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'cli-ro-ok' } }));
   `);
-  const closedServer = http.createServer();
-  await new Promise((resolve) => closedServer.listen(0, '127.0.0.1', resolve));
-  const deadPort = closedServer.address().port;
-  await new Promise((resolve) => closedServer.close(resolve));
-  const exhaustServer = http.createServer((_req, res) => {
-    res.end(JSON.stringify({ id: 'ex', status: 'completed', output: [{ type: 'function_call', name: 'list_files', call_id: 'c1', arguments: '{}' }] }));
-  });
-  await new Promise((resolve) => exhaustServer.listen(0, '127.0.0.1', resolve));
-  const slowServer = http.createServer((_req, _res) => {});
-  await new Promise((resolve) => slowServer.listen(0, '127.0.0.1', resolve));
   context.after(() => {
     if (prevGempieHome === undefined) delete process.env.GEMPIE_HOME;
     else process.env.GEMPIE_HOME = prevGempieHome;
-    exhaustServer.closeAllConnections?.();
-    slowServer.closeAllConnections?.();
-    exhaustServer.close();
-    slowServer.close();
     rmTempDir(root);
   });
 
   const makeWorker = (channel) => ({
     id: 'R1', label: 'R1', deps: [],
     agent_preset: { name: 'file-searcher', developer_instructions: '探查' },
-    effective_model: 'auto/gpt-6.3-astra', model_for_cli: 'auto/gpt-6.3-astra',
+    effective_model: 'auto/gpt-6.1-terra', model_for_cli: 'auto/gpt-6.1-terra',
     effective_effort: 'medium', effective_subagent_effort: 'medium', service_tier: '',
     logical_sandbox: 'read-only', sandbox: 'read-only', scope_entries: [],
     prompt_input: '探查', spec_file: path.join(root, 'spec.md'),
@@ -605,56 +500,16 @@ test('auto 模式下只读 HTTP 异常（含网络拒绝、超时、轮次耗尽
     require_git: false, ephemeral: true, no_subagents: true, channel,
   });
 
-  const countExecRuns = () => fs.existsSync(execMarker) ? fs.readFileSync(execMarker, 'utf8').trim().split(/\r?\n/).filter(Boolean).length : 0;
-  const countAppRuns = () => fs.existsSync(appMarker) ? fs.readFileSync(appMarker, 'utf8').trim().split(/\r?\n/).filter(Boolean).length : 0;
-
   const autoOut = await executeWorkerPool({
     workers: [makeWorker('auto')],
     workDir: root, maxConcurrent: 1, channel: 'auto',
-    gatewayUrl: `http://127.0.0.1:${deadPort}`,
     codexBin: { bin: mockBin, is_override: false }, codexHome: path.join(root, '.codex'),
     quiet: true, actionName: 'research',
   });
   assert.equal(autoOut.results[0].exit_code, 0);
   assert.equal(autoOut.results[0].channel, 'exec');
-  assert.equal(countExecRuns(), 1);
-  assert.equal(countAppRuns(), 0);
-
-  const exhaustOut = await executeWorkerPool({
-    workers: [makeWorker('auto')],
-    workDir: root, maxConcurrent: 1, channel: 'auto',
-    gatewayUrl: `http://127.0.0.1:${exhaustServer.address().port}`,
-    codexBin: { bin: mockBin, is_override: false }, codexHome: path.join(root, '.codex'),
-    quiet: true, actionName: 'research',
-  });
-  assert.equal(exhaustOut.results[0].exit_code, 0);
-  assert.equal(exhaustOut.results[0].channel, 'exec');
-  assert.equal(countExecRuns(), 2);
-  assert.equal(countAppRuns(), 0);
-
-  const timeoutOut = await executeWorkerPool({
-    workers: [makeWorker('auto')],
-    workDir: root, maxConcurrent: 1, channel: 'auto',
-    gatewayUrl: `http://127.0.0.1:${slowServer.address().port}`,
-    codexBin: { bin: mockBin, is_override: false }, codexHome: path.join(root, '.codex'),
-    timeoutSec: 0.05, quiet: true, actionName: 'research',
-  });
-  assert.equal(timeoutOut.results[0].exit_code, 0);
-  assert.equal(timeoutOut.results[0].channel, 'exec');
-  assert.equal(countExecRuns(), 3);
-  assert.equal(countAppRuns(), 0);
-
-  const httpOut = await executeWorkerPool({
-    workers: [makeWorker('http')],
-    workDir: root, maxConcurrent: 1, channel: 'http',
-    gatewayUrl: `http://127.0.0.1:${deadPort}`,
-    codexBin: { bin: mockBin, is_override: false }, codexHome: path.join(root, '.codex'),
-    quiet: true, actionName: 'research',
-  });
-  assert.notEqual(httpOut.results[0].exit_code, 0);
-  assert.equal(httpOut.results[0].channel, 'http');
-  assert.equal(countExecRuns(), 3);
-  assert.equal(countAppRuns(), 0);
+  assert.equal(fs.readFileSync(appMarker, 'utf8').trim().split(/\r?\n/).length, 1);
+  assert.equal(fs.readFileSync(execMarker, 'utf8').trim().split(/\r?\n/).length, 1);
 
   const appRoot = makeTempDir('mhk-ro-app-');
   const appProbeMarker = path.join(appRoot, 'probe.txt');
@@ -668,7 +523,6 @@ test('auto 模式下只读 HTTP 异常（含网络拒绝、超时、轮次耗尽
   const appOut = await executeWorkerPool({
     workers: [{ ...makeWorker('auto'), attempt_summary_file: path.join(appRoot, 's.md'), attempt_run_log_file: path.join(appRoot, 'r.log') }],
     workDir: appRoot, maxConcurrent: 1, channel: 'auto',
-    gatewayUrl: `http://127.0.0.1:${deadPort}`,
     codexBin: { bin: process.execPath, is_override: false }, codexHome: path.join(root, '.codex'),
     quiet: true, actionName: 'research',
   });
@@ -737,29 +591,105 @@ test('buildChildEnvWithManagedBin 自动注入 GOCACHE，runCodexStreaming 区�
   assert.equal(execRes.channel, 'exec');
 });
 
+test('exec 通道识别 stderr 429，单次通知限流并返回 75', async (context) => {
+  const root = makeTempDir('mhk-exec-quota-');
+  context.after(() => rmTempDir(root));
+  const mockBin = createMockCodexBin(root, `
+    process.stderr.write('429 Too many requests\\n');
+    process.exit(0);
+  `);
+  let notifications = 0;
+  const result = await runCodexStreaming(mockBin, [], {
+    cwd: root,
+    input: '',
+    runLogFile: path.join(root, 'quota.log'),
+    quiet: true,
+    onRateLimit: () => { notifications++; },
+  });
+  assert.equal(result.exit_code, 75);
+  assert.equal(result.rate_limit_notified, true);
+  assert.equal(notifications, 1);
+});
+
+test('exec 通道的无效 stderr 不刷新停滞时钟，且 watchdog 使用注入时钟', async (context) => {
+  const root = makeTempDir('mhk-exec-stall-');
+  context.after(() => rmTempDir(root));
+  const mockBin = createMockCodexBin(root, `
+    setInterval(() => process.stderr.write('unrelated noise\\n'), 20);
+  `);
+  let clock = 0;
+  const result = await runCodexStreaming(mockBin, [], {
+    cwd: root,
+    input: '',
+    runLogFile: path.join(root, 'stall.log'),
+    quiet: true,
+    timeoutSec: 0,
+    stallTimeoutSec: 0.1,
+    ttftTimeoutSec: 0.1,
+    nowFn: () => { clock += 1000; return clock; },
+  });
+  assert.equal(result.exit_code, 126);
+  assert.equal(result.stalled, true);
+});
+
+test('Slim Codex 配置实际转为 app-server/exec 的配置覆盖参数并传递 CODEX_HOME', async (context) => {
+  const root = makeTempDir('mhk-slim-config-');
+  context.after(() => rmTempDir(root));
+  const codexHome = path.join(root, 'codex');
+  writeFile(path.join(codexHome, 'config.toml'), 'model_catalog_json = "catalog.json"\n[model_providers.magpie]\nbase_url = "http://127.0.0.1:1234/v1"\n');
+  const slimPath = ensureSlimCodexConfig(codexHome);
+  const configArgs = collectSlimCodexArgs(slimPath);
+  assert.ok(configArgs.includes('-c'));
+  assert.ok(configArgs.some((value) => value.includes('model_providers.magpie.base_url')));
+  assert.equal(buildChildEnvWithManagedBin({ PATH: process.env.PATH || '' }, path.join(root, 'control')).CODEX_HOME, undefined);
+  const childEnv = { ...process.env, CODEX_HOME: codexHome };
+  assert.equal(buildChildEnvWithManagedBin(childEnv, path.join(root, 'control')).CODEX_HOME, codexHome);
+  const args = buildCodexArgs({ workDir: root, sandbox: 'read-only', summaryFile: path.join(root, 'summary.md'), configArgs });
+  assert.ok(args.includes('model_catalog_json="catalog.json"'));
+  const envMarker = path.join(root, 'codex-home.txt');
+  const mockBin = createMockCodexBin(root, `
+    import fs from 'node:fs';
+    fs.writeFileSync(${JSON.stringify(envMarker)}, process.env.CODEX_HOME || '');
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'ok' } }));
+  `);
+  const envResult = await runCodexStreaming(mockBin, [], {
+    cwd: root,
+    input: '',
+    runLogFile: path.join(root, 'env.log'),
+    quiet: true,
+    codexHome,
+  });
+  assert.equal(envResult.exit_code, 0);
+  assert.equal(fs.readFileSync(envMarker, 'utf8'), codexHome);
+});
+
 test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验缺失预设，stats 保留 output_tps', async (context) => {
   const root = makeTempDir('mhk-gate-stats-');
   const controlDir = path.join(root, 'control');
   const codexHome = path.join(root, '.codex');
   const ws = path.join(root, 'ws');
-  const server = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    res.end(JSON.stringify({
-      status: 'completed',
-      output_text: '独立裁判结论: PASS\n需求贴合与 Scope 纯净度: 5/5\n边界与异常完备性: 5/5\n架构契约一致性: 5/5\n可运行证据完整度: 5/5',
-    }));
+  let replyMode = 'pass';
+  const capturedInputs = [];
+  let hits = 0;
+  const { codexBin } = await createMockAppServerCodexBin(context, root, ({ turnStart }) => {
+    hits++;
+    const text = turnStart?.input?.[0]?.text || '';
+    capturedInputs.push(text);
+    if (replyMode === 'incomplete') {
+      return { text: '独立裁判结论: PASS\n需求贴合与 Scope 纯净度: 5/5' };
+    }
+    if (replyMode === 'bad') {
+      return { text: '独立裁判结论: IMPL_FIX\n需求贴合与 Scope 纯净度: 6/5' };
+    }
+    if (replyMode === 'arch') {
+      return { text: '独立裁判结论: ARCH_MISMATCH\n需求贴合与 Scope 纯净度: 3/5\n边界与异常完备性: 4/5\n架构契约一致性: 3/5\n可运行证据完整度: 4/5' };
+    }
+    return { text: '独立裁判结论: PASS\n需求贴合与 Scope 纯净度: 5/5\n边界与异常完备性: 5/5\n架构契约一致性: 5/5\n可运行证据完整度: 5/5' };
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => {
-    server.closeAllConnections?.();
-    server.close();
-    rmTempDir(root);
-  });
+  context.after(() => rmTempDir(root));
   writeFile(path.join(codexHome, 'config.toml'), 'model = "auto/gpt-6.3-astra"\n');
   writeFile(path.join(codexHome, 'agents', 'file-searcher.toml'), 'model = "auto/gpt-6.1-terra"\n');
-  writeFile(path.join(codexHome, 'agents', 'backend-code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
-  writeFile(path.join(codexHome, 'agents', 'frontend-code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
+  writeFile(path.join(codexHome, 'agents', 'code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
   writeFile(path.join(ws, 'a.js'), 'export const a = 1;\n');
   writeFile(path.join(ws, 'view.tsx'), 'export const View = () => null;\n');
   const spec = path.join(ws, 'spec.md');
@@ -770,12 +700,12 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
     usage: { uncached_input_tokens: 100, cached_input_tokens: 0, output_tokens: 50 },
   }) + '\n');
 
-  const env = { GEMPIE_HOME: controlDir, CODEX_HOME: codexHome, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${server.address().port}` };
+  const env = { GEMPIE_HOME: controlDir, CODEX_HOME: codexHome, CODEX_BIN: codexBin };
   const initRes = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '测试默认裁判', '--scope', 'a.js'], { env }).stdout);
   runNode(HANDOFF, ['status', '--task', initRes.task_id, '--phase', 'EXEC'], { env });
   const { stdout: gateStdout } = await execFileAsync(
     process.execPath,
-    [WORKER, 'gate', '--task', initRes.task_id, '--spec-file', spec, '--no-verify', '--channel', 'http'],
+    [WORKER, 'gate', '--task', initRes.task_id, '--spec-file', spec, '--no-verify', '--channel', 'app-server'],
     { env: { ...process.env, ...env }, timeout: 15000 }
   );
   const gateRes = JSON.parse(gateStdout);
@@ -790,18 +720,18 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   writeFile(spec2, '## Scope\n- `view.tsx`\n');
   const { stdout: mixedOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'gate', '--task', mixedInit.task_id, '--specs', `${spec},${spec2}`, '--no-verify', '--channel', 'http'],
+    [WORKER, 'gate', '--task', mixedInit.task_id, '--specs', `${spec},${spec2}`, '--no-verify', '--channel', 'app-server'],
     { env: { ...process.env, ...env }, timeout: 15000 }
   );
   const mixedRes = JSON.parse(mixedOut);
   assert.equal(mixedRes.ok, true, JSON.stringify(mixedRes));
-  assert.equal(mixedRes.judge.total_workers, 4);
-  assert.deepEqual(mixedRes.judge.results.map((r) => r.subagent).sort(), ['backend-code-reviewer', 'backend-code-reviewer', 'frontend-code-reviewer', 'frontend-code-reviewer']);
+  assert.equal(mixedRes.judge.total_workers, 2);
+  assert.deepEqual(mixedRes.judge.results.map((r) => r.subagent).sort(), ['code-reviewer', 'code-reviewer']);
   assert.deepEqual([...new Set(mixedRes.judge.results.map((r) => r.spec_file))].sort(), [spec, spec2].sort());
 
   const prevJudgePath = path.join(controlDir, 'runtime', 'logs', `${mixedInit.task_id}-attempt-0-prev-judge.md`);
   writeFile(prevJudgePath, [
-    `[裁判角色: backend-code-reviewer | 规格: ${spec}]`,
+    `[裁判角色: code-reviewer | 规格: ${spec}]`,
     '独立裁判结论: IMPL_FIX',
     '需求贴合与 Scope 纯净度: 3/5',
     '边界与异常完备性: 4/5',
@@ -809,7 +739,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
     '可运行证据完整度: 4/5',
     '阻塞项: BLOCKER_S1',
     '[/裁判节点]',
-    `[裁判角色: backend-code-reviewer | 规格: ${spec2}]`,
+    `[裁判角色: code-reviewer | 规格: ${spec2}]`,
     '独立裁判结论: IMPL_FIX',
     '需求贴合与 Scope 纯净度: 3/5',
     '边界与异常完备性: 4/5',
@@ -818,36 +748,20 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
     '阻塞项: BLOCKER_S2',
     '[/裁判节点]',
   ].join('\n'));
-  const capturedInputs = [];
-  let mode = 'incomplete';
-  const server2 = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    capturedInputs.push(JSON.parse(body).input);
-    if (mode === 'incomplete') {
-      res.end(JSON.stringify({ status: 'completed', output_text: '独立裁判结论: PASS\n需求贴合与 Scope 纯净度: 5/5' }));
-      return;
-    }
-    res.end(JSON.stringify({
-      status: 'completed',
-      output_text: '独立裁判结论: PASS\n需求贴合与 Scope 纯净度: 5/5\n边界与异常完备性: 5/5\n架构契约一致性: 5/5\n可运行证据完整度: 5/5',
-    }));
-  });
-  await new Promise((resolve) => server2.listen(0, '127.0.0.1', resolve));
-  context.after(() => { server2.closeAllConnections?.(); server2.close(); });
-  const env2 = { ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${server2.address().port}` };
+  capturedInputs.length = 0;
+  replyMode = 'incomplete';
   const { stdout: badIncOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'gate', '--task', mixedInit.task_id, '--specs', `${spec},${spec2}`, '--no-verify', '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env2 }, timeout: 15000 }
+    [WORKER, 'gate', '--task', mixedInit.task_id, '--specs', `${spec},${spec2}`, '--no-verify', '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   ).catch((e) => e);
   assert.equal(JSON.parse(badIncOut).judge.code, 'JUDGE_INCOMPLETE_VERDICT');
-  mode = 'pass';
+  replyMode = 'pass';
   capturedInputs.length = 0;
   const { stdout: twoSpecOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'gate', '--task', mixedInit.task_id, '--specs', `${spec},${spec2}`, '--no-verify', '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env2 }, timeout: 15000 }
+    [WORKER, 'gate', '--task', mixedInit.task_id, '--specs', `${spec},${spec2}`, '--no-verify', '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   );
   const twoSpecRes = JSON.parse(twoSpecOut);
   assert.equal(twoSpecRes.ok, true, JSON.stringify(twoSpecRes));
@@ -858,38 +772,33 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   capturedInputs.length = 0;
   const { stdout: singleSpecOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'gate', '--task', mixedInit.task_id, '--spec-file', spec2, '--no-verify', '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env2 }, timeout: 15000 }
+    [WORKER, 'gate', '--task', mixedInit.task_id, '--spec-file', spec2, '--no-verify', '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   );
-  server2.closeAllConnections?.();
-  server2.close();
   const singleSpecRes = JSON.parse(singleSpecOut);
   assert.equal(singleSpecRes.ok, true);
   assert.equal(singleSpecRes.judge.total_workers, 1);
   assert.equal(singleSpecRes.judge.results[0].spec_file, spec2);
   assert.match(capturedInputs[0], /BLOCKER_S2/);
+  assert.match(capturedInputs[0], /\[终端只读裁剪/);
 
   const spec3 = path.join(ws, 'spec3.md');
   writeFile(spec3, '## Scope\n- `a.js`\n');
   const { stdout: zeroMatchOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'gate', '--task', mixedInit.task_id, '--spec-file', spec3, '--no-verify', '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env2 }, timeout: 15000 }
+    [WORKER, 'gate', '--task', mixedInit.task_id, '--spec-file', spec3, '--no-verify', '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   ).catch((e) => e);
   assert.equal(JSON.parse(zeroMatchOut).judge.code, 'NO_MATCHING_FAILED_REVIEWERS');
 
   const noReportInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '首次缺项不落盘', '--scope', 'a.js'], { env }).stdout);
   const noReportState = runNode(HANDOFF, ['status', '--task', noReportInit.task_id, '--phase', 'EXEC'], { env });
   const firstJudgePath = JSON.parse(noReportState.stdout).judge_report_path;
-  const serverBad = http.createServer((_req, res) => {
-    res.end(JSON.stringify({ status: 'completed', output_text: '独立裁判结论: IMPL_FIX\n需求贴合与 Scope 纯净度: 6/5' }));
-  });
-  await new Promise((resolve) => serverBad.listen(0, '127.0.0.1', resolve));
-  context.after(() => { serverBad.closeAllConnections?.(); serverBad.close(); });
+  replyMode = 'bad';
   const { stdout: badFirstOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'gate', '--task', noReportInit.task_id, '--spec-file', spec, '--no-verify', '--channel', 'http'],
-    { env: { ...process.env, ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${serverBad.address().port}` }, timeout: 15000 }
+    [WORKER, 'gate', '--task', noReportInit.task_id, '--spec-file', spec, '--no-verify', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   ).catch((e) => e);
   assert.equal(JSON.parse(badFirstOut).judge.code, 'JUDGE_FAILED');
   assert.equal(fs.existsSync(firstJudgePath), false);
@@ -911,11 +820,9 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   let badPreserveErr = null;
   await execFileAsync(
     process.execPath,
-    [WORKER, 'gate', '--task', noReportInit.task_id, '--spec-file', spec, '--no-verify', '--channel', 'http'],
-    { env: { ...process.env, ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${serverBad.address().port}` }, timeout: 15000 }
+    [WORKER, 'gate', '--task', noReportInit.task_id, '--spec-file', spec, '--no-verify', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   ).catch((e) => { badPreserveErr = e; });
-  serverBad.closeAllConnections?.();
-  serverBad.close();
   assert.equal(badPreserveErr?.code, 3);
   assert.equal(JSON.parse(badPreserveErr.stdout).judge.code, 'JUDGE_FAILED');
   assert.equal(Buffer.compare(fs.readFileSync(firstJudgePath), preservedBytes), 0);
@@ -947,27 +854,15 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
     '[/裁判节点]',
   ].join('\n'));
 
-  let serverHits = 0;
-  let defaultSeenInput = '';
-  const serverDefault = http.createServer(async (req, res) => {
-    serverHits++;
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    defaultSeenInput = JSON.parse(body).input;
-    res.end(JSON.stringify({
-      status: 'completed',
-      output_text: '独立裁判结论: PASS\n需求贴合与 Scope 纯净度: 5/5\n边界与异常完备性: 5/5\n架构契约一致性: 5/5\n可运行证据完整度: 5/5',
-    }));
-  });
-  await new Promise((resolve) => serverDefault.listen(0, '127.0.0.1', resolve));
-  context.after(() => { serverDefault.closeAllConnections?.(); serverDefault.close(); });
+  replyMode = 'pass';
+  capturedInputs.length = 0;
   const { stdout: defOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'judge', '--task', fallbackInit.task_id, '--spec-file', spec, '--no-auto-preset', '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${serverDefault.address().port}` }, timeout: 15000 }
+    [WORKER, 'judge', '--task', fallbackInit.task_id, '--spec-file', spec, '--no-auto-preset', '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   );
   assert.equal(JSON.parse(defOut).ok, true);
-  assert.match(defaultSeenInput, /FALLBACK_COMPLETE_BLOCKER/);
+  assert.match(capturedInputs.at(-1), /FALLBACK_COMPLETE_BLOCKER/);
 
   const ambigInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '歧义无标记历史', '--scope', 'a.js'], { env }).stdout);
   runNode(HANDOFF, ['status', '--task', ambigInit.task_id, '--phase', 'EXEC'], { env });
@@ -978,11 +873,11 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
     '架构契约一致性: 4/5',
     '可运行证据完整度: 4/5',
   ].join('\n'));
-  const hitsBeforeAmbig = serverHits;
+  const hitsBeforeAmbig = hits;
   const { stdout: ambigOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'judge', '--task', ambigInit.task_id, '--specs', `${spec},${spec2}`, '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${serverDefault.address().port}` }, timeout: 15000 }
+    [WORKER, 'judge', '--task', ambigInit.task_id, '--specs', `${spec},${spec2}`, '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   ).catch((e) => e);
   const dupExactInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '重复精确裁判历史', '--scope', 'a.js'], { env }).stdout);
   const dupExactState = JSON.parse(runNode(HANDOFF, ['status', '--task', dupExactInit.task_id, '--phase', 'EXEC'], { env }).stdout);
@@ -1006,11 +901,11 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   ].join('\n'));
   const { stdout: dupExactOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'judge', '--task', dupExactInit.task_id, '--spec-file', spec, '--no-auto-preset', '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${serverDefault.address().port}` }, timeout: 15000 }
+    [WORKER, 'judge', '--task', dupExactInit.task_id, '--spec-file', spec, '--no-auto-preset', '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   ).catch((e) => e);
   assert.equal(JSON.parse(dupExactOut).code, 'AMBIGUOUS_JUDGE_HISTORY');
-  assert.equal(serverHits, hitsBeforeAmbig);
+  assert.equal(hits, hitsBeforeAmbig);
 
   const exactPassInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '精确PASS不回退无规格失败', '--scope', 'a.js'], { env }).stdout);
   const exactPassState = JSON.parse(runNode(HANDOFF, ['status', '--task', exactPassInit.task_id, '--phase', 'EXEC'], { env }).stdout);
@@ -1034,16 +929,13 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   ].join('\n'));
   const { stdout: exactPassOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'judge', '--task', exactPassInit.task_id, '--spec-file', spec, '--no-auto-preset', '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${serverDefault.address().port}` }, timeout: 15000 }
+    [WORKER, 'judge', '--task', exactPassInit.task_id, '--spec-file', spec, '--no-auto-preset', '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   ).catch((e) => e);
   assert.equal(JSON.parse(exactPassOut).code, 'NO_MATCHING_FAILED_REVIEWERS');
-  assert.equal(serverHits, hitsBeforeAmbig);
-
-  serverDefault.closeAllConnections?.();
-  serverDefault.close();
+  assert.equal(hits, hitsBeforeAmbig);
   assert.equal(JSON.parse(ambigOut).code, 'AMBIGUOUS_JUDGE_HISTORY');
-  assert.equal(serverHits, hitsBeforeAmbig);
+  assert.equal(hits, hitsBeforeAmbig);
 
   const untaggedLegacySec = splitJudgeReviewerSections([
     '需求贴合与 Scope 纯净度: 3/5',
@@ -1071,7 +963,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   const mixedRoleState = JSON.parse(runNode(HANDOFF, ['status', '--task', mixedRoleInit.task_id, '--phase', 'EXEC'], { env }).stdout);
   writeFile(mixedRoleState.judge_report_path, [
     `Workspace-SHA256: ${'e'.repeat(64)}`,
-    `[裁判角色: backend-code-reviewer | 规格: ${spec}]`,
+    `[裁判角色: code-reviewer | 规格: ${spec}]`,
     '独立裁判结论: IMPL_FIX',
     '需求贴合与 Scope 纯净度: 3/5',
     '边界与异常完备性: 4/5',
@@ -1081,49 +973,27 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
     '[/裁判节点]',
     '独立裁判结论: IMPL_FIX',
   ].join('\n'));
-  let mixedRoleHits = 0;
-  let mixedRoleSeenInput = '';
-  const serverMixedRole = http.createServer(async (req, res) => {
-    mixedRoleHits++;
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    mixedRoleSeenInput = JSON.parse(body).input;
-    res.end(JSON.stringify({
-      status: 'completed',
-      output_text: '独立裁判结论: PASS\n需求贴合与 Scope 纯净度: 5/5\n边界与异常完备性: 5/5\n架构契约一致性: 5/5\n可运行证据完整度: 5/5',
-    }));
-  });
-  await new Promise((resolve) => serverMixedRole.listen(0, '127.0.0.1', resolve));
-  context.after(() => { serverMixedRole.closeAllConnections?.(); serverMixedRole.close(); });
+  capturedInputs.length = 0;
+  replyMode = 'pass';
+  const hitsBeforeMixed = hits;
   const { stdout: mixedRoleOut } = await execFileAsync(
     process.execPath,
-    [WORKER, 'judge', '--task', mixedRoleInit.task_id, '--agent', '  Backend-Code-Reviewer  ', '--spec-file', spec, '--only-failed-dimensions', '--channel', 'http'],
-    { env: { ...process.env, ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${serverMixedRole.address().port}` }, timeout: 15000 }
+    [WORKER, 'judge', '--task', mixedRoleInit.task_id, '--agent', '  Code-Reviewer  ', '--spec-file', spec, '--only-failed-dimensions', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   );
   assert.equal(JSON.parse(mixedRoleOut).ok, true);
-  assert.equal(mixedRoleHits, 1);
-  assert.match(mixedRoleSeenInput, /BLOCKER_MIXED_CASE_WHITESPACE/);
-  serverMixedRole.closeAllConnections?.();
-  serverMixedRole.close();
+  assert.equal(hits - hitsBeforeMixed, 1);
+  assert.match(capturedInputs[0], /BLOCKER_MIXED_CASE_WHITESPACE/);
 
   const archInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '非通过标签一致性与冲突拒绝', '--scope', 'a.js'], { env }).stdout);
   const archState = JSON.parse(runNode(HANDOFF, ['status', '--task', archInit.task_id, '--phase', 'EXEC'], { env }).stdout);
-  const serverArch = http.createServer((_req, res) => {
-    res.end(JSON.stringify({
-      status: 'completed',
-      output_text: '独立裁判结论: ARCH_MISMATCH\n需求贴合与 Scope 纯净度: 3/5\n边界与异常完备性: 4/5\n架构契约一致性: 3/5\n可运行证据完整度: 4/5',
-    }));
-  });
-  await new Promise((resolve) => serverArch.listen(0, '127.0.0.1', resolve));
-  context.after(() => { serverArch.closeAllConnections?.(); serverArch.close(); });
+  replyMode = 'arch';
   let archErr = null;
   await execFileAsync(
     process.execPath,
-    [WORKER, 'judge', '--task', archInit.task_id, '--spec-file', spec, '--no-auto-preset', '--channel', 'http'],
-    { env: { ...process.env, ...env, GEMPIE_GATEWAY_URL: `http://127.0.0.1:${serverArch.address().port}` }, timeout: 15000 }
+    [WORKER, 'judge', '--task', archInit.task_id, '--spec-file', spec, '--no-auto-preset', '--channel', 'app-server'],
+    { env: { ...process.env, ...env }, timeout: 15000 }
   ).catch((e) => { archErr = e; });
-  serverArch.closeAllConnections?.();
-  serverArch.close();
   assert.equal(archErr?.code, 3);
   assert.equal(JSON.parse(archErr.stdout).code, 'JUDGE_FAILED');
   assert.match(fs.readFileSync(archState.judge_report_path, 'utf8'), /独立裁判结论:\s*ARCH_MISMATCH\s*$/);
@@ -1157,8 +1027,8 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   ].join('\n'));
   assert.equal(archConflictSec.valid, false);
 
-  writeFile(path.join(codexHome, 'agents', 'backend-code-reviewer.toml'), '# missing model\n');
-  writeFile(path.join(codexHome, 'agents', 'backend-code-reviewer.md'), '---\nmodel: auto/gpt-6.2-sol\n---\n');
+  writeFile(path.join(codexHome, 'agents', 'code-reviewer.toml'), '# missing model\n');
+  writeFile(path.join(codexHome, 'agents', 'code-reviewer.md'), '---\nmodel: auto/gpt-6.2-sol\n---\n');
   const missingPresetRes = JSON.parse(runNode(WORKER, ['gate', '--task', initRes.task_id, '--spec-file', spec, '--no-verify'], { env }).stdout);
   assert.equal(missingPresetRes.ok, false);
   assert.equal(missingPresetRes.code, 'JUDGE_PRESET_UNAVAILABLE');
@@ -1186,10 +1056,8 @@ test('裁判禁读外部 SKILL.md，连续 IMPL_FIX 限制、并发互斥与跨�
   const inputs = [];
   let decision;
   let hold;
-  const server = http.createServer(async (request, response) => {
-    let body = '';
-    for await (const chunk of request) body += chunk;
-    inputs.push(JSON.parse(body).input);
+  const { codexBin } = await createMockAppServerCodexBin(context, root, async ({ turnStart }) => {
+    inputs.push(turnStart?.input?.[0]?.text || '');
     const verdict = decision;
     if (hold) {
       const { arrived, release } = hold;
@@ -1197,31 +1065,25 @@ test('裁判禁读外部 SKILL.md，连续 IMPL_FIX 限制、并发互斥与跨�
       arrived.resolve();
       await release.promise;
     }
-    response.end(JSON.stringify({
-      status: 'completed',
-      output_text: verdict === 'INCOMPLETE' ? '独立裁判结论: IMPL_FIX\n需求贴合与 Scope 纯净度: 3/5' : [
+    return {
+      text: verdict === 'INCOMPLETE' ? '独立裁判结论: IMPL_FIX\n需求贴合与 Scope 纯净度: 3/5' : [
         `独立裁判结论: ${verdict}`,
         `需求贴合与 Scope 纯净度: ${verdict === 'IMPL_FIX' ? 3 : 4}/5`,
         '边界与异常完备性: 4/5',
         `架构契约一致性: ${verdict === 'ARCH_MISMATCH' ? 3 : 4}/5`,
         `可运行证据完整度: ${verdict === 'EVIDENCE_ONLY' ? 3 : 4}/5`,
       ].join('\n'),
-    }));
+    };
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => {
-    server.closeAllConnections?.();
-    server.close();
-    rmTempDir(root);
-  });
+  context.after(() => rmTempDir(root));
   writeFile(path.join(codexHome, 'config.toml'), 'model = "auto/gpt-6.3-astra"\n');
-  writeFile(path.join(codexHome, 'agents', 'backend-code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
+  writeFile(path.join(codexHome, 'agents', 'code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
   writeFile(path.join(ws, 'a.js'), 'export const a = 1;\n');
   writeFile(spec, '## Scope\n- `a.js`\n');
   const env = {
     GEMPIE_HOME: path.join(root, 'control'),
     CODEX_HOME: codexHome,
-    GEMPIE_GATEWAY_URL: `http://127.0.0.1:${server.address().port}`,
+    CODEX_BIN: codexBin,
   };
   const init = runNode(HANDOFF, ['init', '--dir', ws, '--title', '裁判收敛测试', '--scope', 'a.js'], { env });
   assert.equal(init.status, 0, init.stdout);
@@ -1236,7 +1098,7 @@ test('裁判禁读外部 SKILL.md，连续 IMPL_FIX 限制、并发互斥与跨�
     decision = verdict;
     const result = await execFileAsync(
       process.execPath,
-      [WORKER, 'gate', '--task', task_id, '--spec-file', spec, '--no-verify', ...flags, '--channel', 'http'],
+      [WORKER, 'gate', '--task', task_id, '--spec-file', spec, '--no-verify', ...flags, '--channel', 'app-server'],
       { env: { ...process.env, ...env }, timeout: 15000 }
     ).catch((error) => error);
     assert.equal(result.code ?? 0, exitCode, result.stdout || result.stderr);
@@ -1328,37 +1190,32 @@ async function createJudgeRace(context, verdict) {
   const arrived = Promise.withResolvers();
   const respond = Promise.withResolvers();
   let hits = 0;
-  const server = http.createServer(async (request, response) => {
-    request.resume();
+  const { codexBin } = await createMockAppServerCodexBin(context, root, async () => {
     hits++;
     arrived.resolve();
     if (verdict === 'PASS') await new Promise((resolve) => setTimeout(resolve, 250));
     else await respond.promise;
-    response.end(JSON.stringify({
-      status: 'completed',
-      output_text: [
+    return {
+      text: [
         `独立裁判结论: ${verdict}`,
         `需求贴合与 Scope 纯净度: ${verdict === 'PASS' ? 5 : 3}/5`,
         '边界与异常完备性: 5/5',
         '架构契约一致性: 5/5',
         '可运行证据完整度: 5/5',
       ].join('\n'),
-    }));
+    };
   });
   context.after(() => {
     respond.resolve();
-    server.closeAllConnections();
-    server.close();
     rmTempDir(root);
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   writeFile(path.join(codexHome, 'config.toml'), 'model = "auto/gpt-6.3-astra"\n');
-  writeFile(path.join(codexHome, 'agents', 'backend-code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
+  writeFile(path.join(codexHome, 'agents', 'code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
   writeFile(path.join(ws, 'a.js'), 'export const a = 1;\n');
   writeFile(spec, '## Scope\n- `a.js`\n');
   const env = {
     ...process.env, GEMPIE_HOME: controlDir, CODEX_HOME: codexHome,
-    GEMPIE_GATEWAY_URL: `http://127.0.0.1:${server.address().port}`,
+    CODEX_BIN: codexBin,
   };
   const init = runNode(HANDOFF, ['init', '--dir', ws, '--title', '裁判锁并发测试', '--scope', 'a.js'], { env });
   assert.equal(init.status, 0, init.stdout);
@@ -1373,13 +1230,66 @@ async function createJudgeRace(context, verdict) {
   assert.equal(initial.attempt, 1);
   const gate = async () => {
     const result = await execFileAsync(process.execPath, [
-      WORKER, 'gate', '--task', task_id, '--spec-file', spec, '--no-verify', '--channel', 'http',
+      WORKER, 'gate', '--task', task_id, '--spec-file', spec, '--no-verify', '--channel', 'app-server',
     ], { env, timeout: 15000 }).catch((error) => error);
     return { exitCode: result.code ?? 0, output: JSON.parse(result.stdout) };
   };
   const readState = () => JSON.parse(fs.readFileSync(state_path, 'utf8'));
-  return { logs, task_id, gate, status, initial, readState, arrived, respond, hits: () => hits };
+  return { logs, task_id, gate, status, initial, readState, arrived, respond, hits: () => hits, env, ws, spec };
 }
+
+test('接力单并发争用最后一个裁判名额时仅允许一次派发', async (context) => {
+  const root = makeTempDir('mhk-budget-race-');
+  context.after(() => rmTempDir(root));
+  const task = { task_id: 'parent', workspace_key: root };
+  const budgetId = judgeBudgetId(task);
+  const file = path.join(root, 'runtime', 'judge-budgets', budgetId + '.json');
+  writeFile(file, JSON.stringify({ used: MAX_JUDGE_CALLS - 1 }));
+  const reserve = async (item, count) => {
+    const result = await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+      import { reserveJudgeCalls } from './scripts/harness-lib.mjs';
+      console.log(JSON.stringify(await reserveJudgeCalls(JSON.parse(process.argv[1]), Number(process.argv[2]))));
+    `, JSON.stringify(item), String(count)], { cwd: KIT_ROOT, env: { ...process.env, GEMPIE_HOME: root } });
+    return JSON.parse(result.stdout);
+  };
+  assert.equal((await reserve(task, 2)).code, 'JUDGE_BUDGET_EXHAUSTED');
+  const results = await Promise.all([reserve(task, 1), reserve({ task_id: 'child', parent_task_id: 'parent', judge_budget_id: budgetId }, 1)]);
+  assert.equal(results.filter(result => result.ok).length, 1);
+  assert.equal(results.filter(result => result.code === 'JUDGE_BUDGET_EXHAUSTED').length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(file)).used, MAX_JUDGE_CALLS);
+});
+
+test('裁判累计上限覆盖跨轮、显式接力与同名版本接力，损坏计数不得重置', async (context) => {
+  const race = await createJudgeRace(context, 'PASS');
+  const { env, ws, spec, task_id } = race;
+  const file = path.join(env.GEMPIE_HOME, 'runtime', 'judge-budgets', judgeBudgetId(race.readState()) + '.json');
+  const handoff = (...args) => {
+    const child = runNode(HANDOFF, args, { env });
+    assert.equal(child.status, 0, child.stdout);
+    return JSON.parse(child.stdout);
+  };
+  const judge = (id, ...args) => runNode(WORKER, ['judge', '--task', id, '--spec-file', spec, '--agent', 'code-reviewer', ...args], { env });
+  writeFile(file, '{broken');
+  assert.equal(JSON.parse(judge(task_id).stdout).code, 'INVALID_JUDGE_BUDGET');
+  writeFile(file, JSON.stringify({ used: MAX_JUDGE_CALLS - 1 }));
+  assert.equal(judge(task_id, '--dry-run').status, 0);
+  assert.equal((await race.gate()).exitCode, 0);
+  assert.equal(JSON.parse(fs.readFileSync(file)).used, MAX_JUDGE_CALLS);
+  await race.status('--inc-attempt');
+  assert.equal((await race.gate()).output.judge.code, 'JUDGE_BUDGET_EXHAUSTED');
+  const child = handoff('init', '--dir', ws, '--slug', 'audit', '--parent-task', task_id);
+  assert.equal(child.parent_task_id, task_id);
+  handoff('status', '--task', child.task_id, '--phase', 'BLOCKED');
+  const next = handoff('init', '--dir', ws, '--slug', 'audit-v2', '--scope', 'a.js');
+  assert.equal(next.parent_task_id, child.task_id);
+  handoff('status', '--task', next.task_id, '--phase', 'EXEC');
+  assert.equal(JSON.parse(judge(next.task_id).stdout).code, 'JUDGE_BUDGET_EXHAUSTED');
+  assert.equal(race.hits(), 1);
+  const other = handoff('init', '--dir', ws, '--slug', 'unrelated');
+  assert.equal(other.parent_task_id, undefined);
+  const invalid = runNode(HANDOFF, ['init', '--dir', env.CODEX_HOME, '--parent-task', task_id], { env });
+  assert.equal(JSON.parse(invalid.stdout).code, 'INVALID_PARENT_TASK');
+});
 
 async function assertSingleJudgeDispatch({ logs, gate, hits }) {
   const results = await Promise.all([gate(), gate()]);
@@ -1481,66 +1391,61 @@ test('内核锁仅支持 Windows 命名管道', () => {
   assert.throws(() => resolveKernelLockEndpoint('k', 'darwin'), { code: 'UNSUPPORTED_LOCK_PLATFORM' });
 });
 
-async function startLocalWsRpcServer(context, handler) {
-  const server = http.createServer();
-  const sockets = new Set();
-  const sendText = (socket, obj) => {
-    const payload = Buffer.from(JSON.stringify(obj), 'utf8');
-    const header = payload.length < 126
-      ? Buffer.from([0x81, payload.length])
-      : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
-    socket.write(Buffer.concat([header, payload]));
-  };
-  server.on('upgrade', (req, socket) => {
-    sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
-    const key = req.headers['sec-websocket-key'];
-    const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
-    socket.write([
-      'HTTP/1.1 101 Switching Protocols',
-      'Upgrade: websocket',
-      'Connection: Upgrade',
-      `Sec-WebSocket-Accept: ${accept}`,
-      '\r\n',
-    ].join('\r\n'));
-    let buf = Buffer.alloc(0);
-    socket.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
-      while (buf.length >= 2) {
-        const opcode = buf[0] & 0x0f;
-        const masked = Boolean(buf[1] & 0x80);
-        let len = buf[1] & 0x7f;
-        let offset = 2;
-        if (len === 126) {
-          if (buf.length < 4) return;
-          len = buf.readUInt16BE(2);
-          offset = 4;
-        } else if (len === 127) {
-          if (buf.length < 10) return;
-          len = Number(buf.readBigUInt64BE(2));
-          offset = 10;
-        }
-        const maskLen = masked ? 4 : 0;
-        if (buf.length < offset + maskLen + len) return;
-        const raw = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
-        if (masked) {
-          const mask = buf.subarray(offset, offset + 4);
-          for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i & 3];
-        }
-        buf = buf.subarray(offset + maskLen + len);
-        if (opcode === 0x08) { socket.end(); return; }
-        if (opcode !== 0x01) continue;
-        handler(JSON.parse(raw.toString('utf8')), (obj) => sendText(socket, obj));
-      }
+test('runAppServerWorker 停滞检测仅接受当前线程的进展', async (context) => {
+  const root = makeTempDir('gempie-ws-stall-');
+  context.after(() => rmTempDir(root));
+  const delta = { method: 'item/agentMessage/delta', params: { threadId: 'active', delta: 'text' } };
+  const scenarios = [
+    ['silent', null],
+    ['other-thread', { method: 'thread/started', params: { thread: { id: 'other' } } }],
+    ['other-token', { method: delta.method, params: { threadId: 'other', delta: 'text' } }],
+    ['global', { method: 'skills/changed', params: {} }],
+    ['thread-settings', { method: 'thread/settings/updated', params: { threadId: 'active' } }],
+    ['unmatched-rpc', { id: 999, result: {} }],
+    ['after-token', { method: 'skills/changed', params: {} }],
+    ['empty-delta', { method: delta.method, params: { threadId: 'active', delta: '' } }],
+    ['empty-tool', { method: 'item/started', params: { threadId: 'active' } }],
+    ['repeated-usage', { method: 'thread/tokenUsage/updated', params: { threadId: 'active', tokenUsage: { total: { inputTokens: 8 } } } }],
+    ['increasing-usage', { method: 'thread/tokenUsage/updated', params: { threadId: 'active', tokenUsage: { total: { inputTokens: 8 } } } }],
+    ['token-extends', null],
+    ['delayed-rpc', null],
+    ['active', delta],
+  ];
+  await Promise.all(scenarios.map(async ([name, notification]) => {
+    let heartbeat, completion, response;
+    const { wsUrl } = await startLocalWsRpcServer(context, (msg, send) => {
+      if (msg.method === 'initialize') send({ id: msg.id, result: {} });
+      if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'active' } } });
+      if (msg.method !== 'turn/start') return;
+      const reply = () => send({ id: msg.id, result: { turn: { id: 'turn' } } });
+      if (name === 'delayed-rpc') response = setTimeout(reply, 1100);
+      else reply();
+      if (name === 'after-token' || name === 'token-extends') send(delta);
+      if (notification) heartbeat = setInterval(() => {
+        if (name === 'increasing-usage') notification.params.tokenUsage.total.inputTokens++;
+        send(notification);
+      }, 100);
+      completion = setTimeout(() => send({
+        method: 'turn/completed', params: { threadId: 'active', turn: { status: 'completed' } },
+      }), 2400);
     });
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => {
-    for (const s of sockets) s.destroy();
-    server.close();
-  });
-  return `ws://127.0.0.1:${server.address().port}`;
-}
+    try {
+      const result = await runAppServerWorker(wsUrl, {
+        cwd: root, input: 'test', runLogFile: path.join(root, name + '.log'), quiet: true,
+        timeoutSec: 6, ttftTimeoutSec: name === 'after-token' ? 4 : 1.2,
+        stallTimeoutSec: name === 'after-token' || name === 'active' ? 0.8 : 4,
+      });
+      const shouldStall = !['active', 'delayed-rpc', 'token-extends', 'increasing-usage'].includes(name);
+      assert.equal(result.exit_code, shouldStall ? 126 : 0, name);
+      assert.equal(result.stalled, shouldStall, name);
+      assert.equal(result.timed_out, false, name);
+    } finally {
+      clearInterval(heartbeat);
+      clearTimeout(response);
+      clearTimeout(completion);
+    }
+  }));
+});
 
 test('runAppServerWorker 通过原生 WebSocket 传递 ephemeral 并消费事件与累计 token 用量', async (context) => {
   const root = makeTempDir('mhk-app-ws-');
@@ -1548,7 +1453,7 @@ test('runAppServerWorker 通过原生 WebSocket 传递 ephemeral 并消费事件
   const runLogFile = path.join(root, 'run.log');
   context.after(() => rmTempDir(root));
   const seen = [];
-  const wsUrl = await startLocalWsRpcServer(context, (msg, send) => {
+  const { wsUrl } = await startLocalWsRpcServer(context, (msg, send) => {
     seen.push(msg);
     if (msg.method === 'initialize') {
       send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex-test' } } });
@@ -1630,7 +1535,7 @@ test('runAppServerWorker 处理 failed turn，且 executeWorkerPool 在无 app-s
     rmTempDir(root);
   });
 
-  const wsUrl = await startLocalWsRpcServer(context, (msg, send) => {
+  const { wsUrl } = await startLocalWsRpcServer(context, (msg, send) => {
     if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: {} });
     else if (msg.method === 'thread/start') send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-fail-1' } } });
     else if (msg.method === 'turn/start') {
@@ -1663,7 +1568,7 @@ test('runAppServerWorker 处理 failed turn，且 executeWorkerPool 在无 app-s
     workers: [{
       id: 'W1',
       label: 'W1',
-      agent_preset: { name: 'backend-dev', developer_instructions: '' },
+      agent_preset: { name: 'dev-worker', developer_instructions: '' },
       channel: 'app-server',
       spec_file: specFile,
       scope_entries: ['a.js'],
@@ -1695,6 +1600,22 @@ test('runAppServerWorker 处理 failed turn，且 executeWorkerPool 在无 app-s
   assert.equal(seenArgs.includes('--remote'), false, `不应包含 --remote: ${seenArgs.join(' ')}`);
 });
 
+test('并发获取同一 App-server 端点只启动并复用一个实例', async (context) => {
+  const root = makeTempDir('mhk-app-inflight-');
+  context.after(() => {
+    shutdownActiveAppServers();
+    rmTempDir(root);
+  });
+  const { codexBin } = await createMockAppServerCodexBin(context, root, () => ({ text: 'ok' }));
+  const codexHome = path.join(root, 'codex');
+  const urls = await Promise.all([
+    acquireAppServerEndpoint(codexBin, { cwd: root, sandbox: 'read-only', codexHome }),
+    acquireAppServerEndpoint(codexBin, { cwd: root, sandbox: 'read-only', codexHome }),
+  ]);
+  assert.ok(urls[0]);
+  assert.equal(urls[0], urls[1]);
+});
+
 test('codex-worker parallel 与 pipeline 默认开启 ephemeral，仅在 --persist-session 时关闭', (context) => {
   const root = makeTempDir('mhk-cli-eph-');
   const controlDir = path.join(root, 'control');
@@ -1705,7 +1626,7 @@ test('codex-worker parallel 与 pipeline 默认开启 ephemeral，仅在 --persi
   context.after(() => rmTempDir(root));
 
   writeFile(path.join(codexHome, 'config.toml'), 'model = "auto/gpt-6.3-astra"\n');
-  writeFile(path.join(codexHome, 'agents', 'backend-dev.toml'), 'model = "auto/gpt-6.3-astra"\n');
+  writeFile(path.join(codexHome, 'agents', 'dev-worker.toml'), 'model = "auto/gpt-6.3-astra"\n');
   writeFile(path.join(codexHome, 'agents', 'fast-coder.toml'), 'model = "auto/gpt-6.3-astra"\n');
   writeFile(path.join(ws, 'a.js'), 'export const a = 1;\n');
   writeFile(specFile, '## Scope\n- `a.js`\n\n测试默认 ephemeral\n');
@@ -1714,7 +1635,7 @@ test('codex-worker parallel 与 pipeline 默认开启 ephemeral，仅在 --persi
 
   const env = { GEMPIE_HOME: controlDir, CODEX_HOME: codexHome };
   const parallelRun = runNode(WORKER, [
-    'parallel', '--work-dir', ws, '--agent', 'backend-dev', '--spec-file', specFile,
+    'parallel', '--work-dir', ws, '--agent', 'dev-worker', '--spec-file', specFile,
     '--channel', 'app-server', '--codex-bin', process.execPath, '--quiet',
   ], { cwd: root, env });
   assert.equal(parallelRun.status, 0, parallelRun.stdout);
@@ -1722,7 +1643,7 @@ test('codex-worker parallel 与 pipeline 默认开启 ephemeral，仅在 --persi
   assert.equal(rec.threadStart.ephemeral, true);
 
   const parallelPersist = runNode(WORKER, [
-    'parallel', '--work-dir', ws, '--agent', 'backend-dev', '--spec-file', specFile,
+    'parallel', '--work-dir', ws, '--agent', 'dev-worker', '--spec-file', specFile,
     '--dry-run', '--persist-session',
   ], { cwd: root, env });
   assert.equal(parallelPersist.status, 0, parallelPersist.stdout);
@@ -1804,67 +1725,58 @@ test('collectCodexDisableArgs 禁用桌面 MCP/插件，buildCodexArgs 抑制审
   assert.equal(closed, true);
 });
 
-test('runDirectHttpWorker 写通道注入 text.format、支持 expected_sha256:null 与合法 noop，拒绝非 noop 空 edits', async (context) => {
-  const root = makeTempDir('mhk-http-schema-');
-  const target = path.join(root, 'target.js');
-  writeFile(target, 'initial\n');
-
-  const seenBodies = [];
-  const replies = [];
-  const server = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    seenBodies.push(JSON.parse(body));
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'completed', output_text: replies.shift() }));
+test('extractJudgeBlockers 与 rework 命令自动生成阻塞修复规格，precheck 标记通用目录告警', async (context) => {
+  const root = makeTempDir('mhk-rework-spec-');
+  const controlDir = path.join(root, 'control');
+  const codexHome = path.join(root, 'codex');
+  const ws = path.join(root, 'ws');
+  const captured = [];
+  const { codexBin } = await createMockAppServerCodexBin(context, root, ({ threadStart, turnStart }) => {
+    captured.push({ instructions: threadStart?.developerInstructions || '', input: turnStart?.input?.[0]?.text || '' });
+    return { text: 'rework fixed' };
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => {
-    server.close();
-    rmTempDir(root);
+  context.after(() => rmTempDir(root));
+
+  const blockers = extractJudgeBlockers([
+    '### 独立裁判结论：IMPL_FIX',
+    '#### 阻塞问题与修复指令',
+    '1. [a.js:12] 缺少空值校验 -> 增加参数判空',
+    '- [b.js:5] 重复导出 -> 删除冗余导出',
+    '#### 非阻塞观察',
+    '- 备注项不应被提取',
+  ].join('\n'));
+  assert.deepEqual(blockers, ['[a.js:12] 缺少空值校验 -> 增加参数判空', '[b.js:5] 重复导出 -> 删除冗余导出']);
+
+  writeFile(path.join(codexHome, 'config.toml'), 'model = "auto/gpt-6.3-astra"\n');
+  writeFile(path.join(codexHome, 'agents', 'fast-coder.toml'), 'model = "auto/gpt-6.3-astra"\ndeveloper_instructions = "角色正文 fast-coder"\n');
+  writeFile(path.join(codexHome, 'agents', 'dev-worker.toml'), 'model = "auto/gpt-6.3-astra"\ndeveloper_instructions = "角色正文 dev-worker"\n');
+  writeFile(path.join(ws, 'a.js'), 'export const a = 1;\n');
+  const planFile = path.join(root, 'plan.md');
+  writeFile(planFile, '# Full Plan\n## Scope\n- `a.js`\n');
+  const env = { GEMPIE_HOME: controlDir, CODEX_HOME: codexHome, CODEX_BIN: codexBin };
+  const init = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--plan-file', planFile, '--scope', 'a.js'], { env }).stdout);
+  const st = JSON.parse(runNode(HANDOFF, ['status', '--task', init.task_id, '--phase', 'FIX_REQUIRED'], { env }).stdout);
+  writeFile(st.judge_report_path, [
+    '独立裁判结论: IMPL_FIX',
+    '#### 阻塞问题与修复指令',
+    '1. [a.js:1] 修复 BLOCKER_TOKEN',
+  ].join('\n'));
+  const reworkDry = JSON.parse(runNode(WORKER, ['rework', '--task', init.task_id, '--dry-run'], { env }).stdout);
+  assert.equal(reworkDry.workers[0].agent_preset.name, 'fast-coder');
+  assert.match(reworkDry.workers[0].prompt_input, /BLOCKER_TOKEN/);
+
+  writeFile(path.join(ws, 'utils', 'helper.js'), 'export const h = 1;\n');
+  const preRes = await runPreJudgeChecksAsync({
+    workspace: ws,
+    requireVerifyLog: false,
+    inspectSnapshot: {
+      in_scope: ['a.js', 'utils/helper.js'],
+      added_files: ['utils/helper.js'],
+      modified_files: ['a.js'],
+    },
   });
-
-  const runWrite = (replyObj, summaryName) => {
-    replies.push(JSON.stringify(replyObj));
-    return runDirectHttpWorker({
-      gatewayUrl: `http://127.0.0.1:${server.address().port}`,
-      model: 'auto/gpt-6.3-astra',
-      effort: 'low',
-      input: 'update',
-      instructions: 'be brief',
-      workDir: root,
-      summaryFile: path.join(root, summaryName),
-      runLogFile: path.join(root, 'http.log'),
-      sandbox: 'workspace-write',
-      allowedScope: ['target.js'],
-    });
-  };
-
-  const editRes = await runWrite({
-    edits: [{ path: 'target.js', content: 'updated\n', expected_sha256: null }],
-    noop: false,
-    reason: null,
-  }, 's1.md');
-  assert.equal(editRes.exit_code, 0);
-  assert.deepEqual(seenBodies[0].text?.format, HTTP_WRITE_RESPONSE_FORMAT);
-  assert.equal(fs.readFileSync(target, 'utf8'), 'updated\n');
-
-  const noopRes = await runWrite({
-    edits: [],
-    noop: true,
-    reason: 'already_satisfied',
-  }, 's2.md');
-  assert.equal(noopRes.exit_code, 0);
-  assert.equal(fs.readFileSync(target, 'utf8'), 'updated\n');
-  assert.ok(fs.existsSync(path.join(root, 's2.md')));
-
-  const badRes = await runWrite({
-    edits: [],
-    noop: false,
-    reason: null,
-  }, 's3.md');
-  assert.equal(badRes.exit_code, 2);
-  assert.match(badRes.summary, /缺少非空 edits 数组/);
+  assert.equal(preRes.ok, true);
+  assert.ok(preRes.advisory_issues.some((i) => i.code === 'GENERIC_DIR_ADVISED' && i.file === 'utils/helper.js'));
 });
 
 for (const { name, error } of [
@@ -1889,7 +1801,7 @@ for (const { name, error } of [
 async function assertRpcQuotaRejection(context, error) {
   const root = makeTempDir('mhk-rpc-quota-');
   context.after(() => rmTempDir(root));
-  const wsUrl = await startLocalWsRpcServer(context, (msg, send) => {
+  const { wsUrl } = await startLocalWsRpcServer(context, (msg, send) => {
     const reply = { jsonrpc: '2.0', id: msg.id };
     if (msg.method === 'initialize') send({ ...reply, result: {} });
     if (msg.method === 'thread/start') send({ ...reply, result: { thread: { id: 'thr-quota' } } });
@@ -1911,38 +1823,30 @@ async function assertRpcQuotaRejection(context, error) {
   assert.match(result.summary, /\[CODEX_INFRA_QUOTA\]/);
 }
 
-for (const cliExitCode of [75, 0]) {
-  const outcome = cliExitCode === 75 ? '保留额度分类与退出码 75' : '成功时返回 0';
-  test(`executeWorkerPool 只读 auto 遇 HTTP 429 后回退 CLI，${outcome}`, async (context) => {
+for (const secondSuccess of [false, true]) {
+  const outcome = secondSuccess ? '第二次重试成功返回 0' : '重试仍限流保留退出码 75';
+  test(`executeWorkerPool 只读 app-server 遇 RPC 429 后限流退避并重试，${outcome}`, async (context) => {
     const root = makeTempDir('mhk-ro-quota-');
     const prevGempieHome = process.env.GEMPIE_HOME;
     process.env.GEMPIE_HOME = path.join(root, 'control');
-    let httpRequests = 0;
-    const server = http.createServer((req, res) => {
-      httpRequests++;
-      req.resume();
-      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0.01' });
-      res.end(JSON.stringify({ error: { message: 'Too many requests' } }));
+    let turns = 0;
+    const { codexBin } = await createMockAppServerCodexBin(context, root, () => {
+      turns++;
+      if (turns === 1 || !secondSuccess) {
+        return { rpcError: { code: 429, message: 'Too many requests', data: { codexErrorInfo: 'usageLimitExceeded' } } };
+      }
+      return { text: 'app-server-retry-ok' };
     });
     context.after(() => {
-      server.close();
-      server.closeAllConnections();
       if (prevGempieHome === undefined) delete process.env.GEMPIE_HOME;
       else process.env.GEMPIE_HOME = prevGempieHome;
       rmTempDir(root);
     });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const mockBin = createMockCodexBin(root, `
-      if (process.argv.includes('app-server')) process.exit(1);
-      const text = ${cliExitCode} === 75 ? '[CODEX_INFRA_QUOTA] Your workspace is out of credits' : 'cli-ok';
-      console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }));
-      process.exitCode = ${cliExitCode};
-    `);
-    const { results } = await executeWorkerPool({
+    const { results, backoff_events } = await executeWorkerPool({
       workers: [{
-        id: 'R1', label: 'R1', deps: [], channel: 'auto',
+        id: 'R1', label: 'R1', deps: [], channel: 'app-server',
         agent_preset: { name: 'file-searcher', developer_instructions: '探查' },
-        effective_model: 'auto/gpt-6.3-astra', model_for_cli: 'auto/gpt-6.3-astra',
+        effective_model: 'auto/gpt-6.1-terra', model_for_cli: 'auto/gpt-6.1-terra',
         effective_effort: 'medium', effective_subagent_effort: 'medium', service_tier: '',
         logical_sandbox: 'read-only', sandbox: 'read-only', scope_entries: [],
         prompt_input: '探查', spec_file: path.join(root, 'spec.md'),
@@ -1950,15 +1854,196 @@ for (const cliExitCode of [75, 0]) {
         attempt_run_log_file: path.join(root, 'run.log'),
         require_git: false, ephemeral: true, no_subagents: true,
       }],
-      workDir: root, maxConcurrent: 1, channel: 'auto',
-      gatewayUrl: `http://127.0.0.1:${server.address().port}`,
-      codexBin: { bin: mockBin, is_override: false }, codexHome: path.join(root, '.codex'),
+      workDir: root, maxConcurrent: 1, channel: 'app-server',
+      quotaRetryDelayMs: 10,
+      codexBin: { bin: codexBin, is_override: false }, codexHome: path.join(root, '.codex'),
       quiet: true, actionName: 'research',
     });
-    assert.ok(httpRequests > 0);
-    assert.equal(results[0].channel, 'exec');
-    assert.equal(results[0].exit_code, cliExitCode);
-    if (cliExitCode === 75) assert.match(results[0].summary_preview, /\[CODEX_INFRA_QUOTA\]/);
-    else assert.equal(results[0].summary_preview, 'cli-ok');
+    assert.equal(turns, 2);
+    assert.ok(backoff_events >= 1);
+    assert.equal(results[0].channel, 'app-server');
+    assert.equal(results[0].exit_code, secondSuccess ? 0 : 75);
+    if (!secondSuccess) assert.match(results[0].summary_preview, /\[CODEX_INFRA_QUOTA\]/);
+    else assert.equal(results[0].summary_preview, 'app-server-retry-ok');
   });
 }
+
+test('resolveNativeCodexClient 解析 Magpie client-shapes 并过滤路由与裁剪头，支持默认回退', (context) => {
+  const root = makeTempDir('gempie-client-shape-');
+  const prevMagpieDataDir = process.env.MAGPIE_DATA_DIR;
+  delete process.env.MAGPIE_DATA_DIR;
+  context.after(() => {
+    if (prevMagpieDataDir === undefined) delete process.env.MAGPIE_DATA_DIR;
+    else process.env.MAGPIE_DATA_DIR = prevMagpieDataDir;
+    rmTempDir(root);
+  });
+
+  const empty = resolveNativeCodexClient({ magpieDataDir: root, codexVersion: 'codex-cli 0.179.2-alpha.1' });
+  assert.equal(empty.source, 'codex-default');
+  assert.deepEqual(empty.clientInfo, { name: 'codex_cli_rs', version: '0.179.2-alpha.1' });
+  assert.equal(empty.httpHeaders.Originator, 'codex_cli_rs');
+  assert.equal(empty.httpHeaders.Version, '0.179.2-alpha.1');
+  assert.match(empty.httpHeaders['User-Agent'], /^codex_cli_rs\/0\.179\.2-alpha\.1 /);
+
+  writeFile(path.join(root, 'client-shapes.json'), JSON.stringify({
+    codex: {
+      originator: ['Codex Desktop'],
+      'user-agent': ['Codex Desktop/0.178.0-alpha.5 (Windows 10.0.26100; x86_64)'],
+      version: ['0.178.0-alpha.5'],
+      'X-Codex-Routing-Hint': ['model=auto/gpt-6.3-astra'],
+      'X-Codex-Exclude': ['tools,usage.attribution'],
+      'X-Codex-Exclude-Stream-Fields': ['delta.sequence_number'],
+      'X-Codex-Beta-Features': ['remote_compaction_v2'],
+    },
+  }));
+  const loaded = resolveNativeCodexClient({ magpieDataDir: root, codexVersion: 'codex-cli 0.179.2-alpha.1' });
+  assert.equal(loaded.source, 'magpie-client-shapes');
+  assert.deepEqual(loaded.clientInfo, { name: 'Codex Desktop', version: '0.178.0-alpha.5' });
+  assert.deepEqual(loaded.httpHeaders, {
+    Originator: 'Codex Desktop',
+    'User-Agent': 'Codex Desktop/0.178.0-alpha.5 (Windows 10.0.26100; x86_64)',
+    Version: '0.178.0-alpha.5',
+  });
+  assert.equal('X-Codex-Routing-Hint' in loaded.httpHeaders, false);
+  assert.equal('X-Codex-Exclude' in loaded.httpHeaders, false);
+});
+
+test('runAppServerWorker 发送来自 Magpie client-shapes 的原生 Codex 标识', async (context) => {
+  const root = makeTempDir('gempie-native-wire-');
+  const prevMagpieDataDir = process.env.MAGPIE_DATA_DIR;
+  delete process.env.MAGPIE_DATA_DIR;
+  writeFile(path.join(root, 'client-shapes.json'), JSON.stringify({
+    codex: {
+      Originator: ['Codex Desktop'],
+      'User-Agent': ['Codex Desktop/0.178.0-alpha.5 (Windows 10.0.26100; x86_64)'],
+      Version: ['0.178.0-alpha.5'],
+      'X-Codex-Routing-Hint': ['model=auto/gpt-6.3-astra'],
+      'X-Codex-Exclude': ['tools'],
+    },
+  }));
+
+  const seenWs = [];
+  const { wsUrl } = await startLocalWsRpcServer(context, (msg, send) => {
+    seenWs.push(msg);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex-test' } } });
+    } else if (msg.method === 'thread/start') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-native-1' } } });
+    } else if (msg.method === 'turn/start') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-1' } } });
+      send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: 'thr-native-1', item: { id: 'm1', type: 'agentMessage', text: 'NATIVE_WS_OK' } } });
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-native-1', turn: { id: 'turn-1', status: 'completed', items: [] } } });
+    }
+  });
+
+  context.after(() => {
+    if (prevMagpieDataDir === undefined) delete process.env.MAGPIE_DATA_DIR;
+    else process.env.MAGPIE_DATA_DIR = prevMagpieDataDir;
+    rmTempDir(root);
+  });
+
+  const wsRes = await runAppServerWorker(wsUrl, {
+    cwd: root,
+    input: 'ping',
+    model: 'auto/gpt-6.3-astra',
+    sandbox: 'read-only',
+    runLogFile: path.join(root, 'ws.log'),
+    quiet: true,
+    magpieDataDir: root,
+  });
+  assert.equal(wsRes.exit_code, 0);
+  const initCall = seenWs.find((m) => m.method === 'initialize');
+  assert.deepEqual(initCall.params.clientInfo, { name: 'Codex Desktop', version: '0.178.0-alpha.5' });
+  assert.notEqual(initCall.params.clientInfo.name, 'gempie');
+});
+
+async function createPipelineRework(context) {
+  const root = makeTempDir('mhk-pipeline-rework-');
+  const workspace = path.join(root, 'workspace');
+  const spec = path.join(root, 'spec.md');
+  const reviews = [];
+  let revision = 0;
+  const { codexBin } = await createMockAppServerCodexBin(context, root, ({ threadStart, turnStart }) => {
+    const isJudge = threadStart?.sandbox === 'read-only';
+    if (isJudge) {
+      reviews.push(turnStart?.input?.[0]?.text || '');
+      const first = reviews.length === 1;
+      return {
+        text: [
+          first ? '独立裁判结论: IMPL_FIX' : '独立裁判结论: PASS',
+          first ? '需求贴合与 Scope 纯净度: 3/5' : '需求贴合与 Scope 纯净度: 5/5',
+          '边界与异常完备性: 5/5',
+          '架构契约一致性: 5/5',
+          '可运行证据完整度: 5/5',
+          first ? '阻塞项: PIPELINE_FIRST_BLOCKER' : '',
+        ].join('\n'),
+      };
+    }
+    writeFile(path.join(workspace, 'a.js'), `const a = ${++revision};\n`);
+    return { text: `write rev ${revision}` };
+  });
+  context.after(() => rmTempDir(root));
+  const env = {
+    ...process.env, USERPROFILE: root, HOME: root, LOCALAPPDATA: path.join(root, 'local'),
+    GEMPIE_HOME: path.join(root, 'control'), MAGPIE_DATA_DIR: path.join(root, 'data'),
+    CODEX_HOME: path.join(root, 'codex'), CODEX_BIN: codexBin,
+  };
+  for (const agent of ['fast-coder', 'dev-worker', 'code-reviewer']) {
+    writeFile(path.join(env.CODEX_HOME, 'agents', `${agent}.toml`), 'model = "auto/gpt-6.2-sol"\n');
+  }
+  writeFile(path.join(workspace, 'a.js'), 'const a = 0;\n');
+  writeFile(spec, '## Scope\n- `a.js`\n');
+  writeFile(path.join(workspace, '.gempie-verify.json'), JSON.stringify({
+    serial: [{ name: 'check', cmd: process.execPath, args: ['--check', 'a.js'] }],
+  }));
+  const init = runNode(HANDOFF, ['init', '--dir', workspace, '--scope', 'a.js'], { env });
+  assert.equal(init.status, 0, init.stdout);
+  const { task_id, state_path, plan_path } = JSON.parse(init.stdout);
+  const state = () => JSON.parse(fs.readFileSync(state_path, 'utf8'));
+  const run = async (command, exitCode, ...flags) => {
+    const result = await execFileAsync(process.execPath, [
+      WORKER, command, '--task', task_id, '--channel', 'app-server', ...flags,
+    ], { env, timeout: 15000 }).catch((error) => error);
+    assert.equal(result.code ?? 0, exitCode, result.stdout || result.stderr || result.message);
+    return JSON.parse(result.stdout);
+  };
+  const pipeline = (exitCode, ...flags) => run('pipeline', exitCode, '--spec-file', spec, ...flags);
+  const first = await pipeline(3);
+  assert.equal(first.stage, 'judge_failed');
+  const { judge_report_path } = first.judge;
+  assert.equal(state().attempt, 1);
+  assert.equal(reviews.length, 1);
+  assert.doesNotMatch(reviews[0], /\[增量复审模式/);
+  const report = fs.readFileSync(judge_report_path, 'utf8');
+  assert.ok(report.includes(`[裁判角色: code-reviewer | 规格: ${plan_path}]`));
+  assert.match(report, /独立裁判结论: IMPL_FIX/);
+  const rerun = async (...flags) => {
+    const result = await pipeline(0, ...flags);
+    assert.equal(result.ok, true);
+    assert.equal(state().attempt, 2);
+    assert.deepEqual(result.judge.results.map((item) => item.subagent), ['code-reviewer']);
+    assert.equal(reviews.length, 2);
+    return reviews[1];
+  };
+  return { run, rerun, reviews, report, reportPath: judge_report_path };
+}
+
+test('pipeline 返工第二轮自动向 code-reviewer 提供上轮阻塞项', async (context) => {
+  const { rerun } = await createPipelineRework(context);
+  const input = await rerun();
+  assert.match(input, /\[增量复审模式[\s\S]*阻塞项: PIPELINE_FIRST_BLOCKER/);
+});
+
+test('pipeline 返工显式关闭增量复审时执行全量评审', async (context) => {
+  const { rerun } = await createPipelineRework(context);
+  assert.doesNotMatch(await rerun('--only-failed-dimensions=false'), /\[增量复审模式|PIPELINE_FIRST_BLOCKER/);
+});
+
+test('pipeline 返工遇到旧角色时显式增量报错，自动复审回退全量', async (context) => {
+  const { run, rerun, reviews, report, reportPath } = await createPipelineRework(context);
+  writeFile(reportPath, report.replace('[裁判角色: code-reviewer |', '[裁判角色: contract-checker |'));
+  const explicit = await run('judge', 2, '--agent', 'code-reviewer', '--only-failed-dimensions');
+  assert.equal(explicit.code, 'NO_MATCHING_FAILED_REVIEWERS');
+  assert.equal(reviews.length, 1);
+  assert.doesNotMatch(await rerun(), /\[增量复审模式|PIPELINE_FIRST_BLOCKER/);
+});

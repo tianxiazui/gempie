@@ -100,7 +100,7 @@ test('Magpie 查询失败、缺失、空值、相对路径和重复 files 均终
   }
 });
 
-test('十个预设仅有 Magpie 模型时自检指出来源，显式同步后全部通过', (context) => {
+test('四个预设仅有 Magpie 模型时自检指出来源，显式同步后全部通过', (context) => {
   const { verify, fixAgents, data, agents } = verificationFixture(context);
   const libraryPath = path.join(data, 'library.json');
   const library = JSON.parse(fs.readFileSync(libraryPath, 'utf8'));
@@ -112,7 +112,7 @@ test('十个预设仅有 Magpie 模型时自检指出来源，显式同步后全
   writeFile(libraryPath, JSON.stringify(library));
   const before = verify();
   assert.equal(before.status, 1);
-  assert.equal(before.stderr.match(/\[FAIL\]/g)?.length, 11, before.stderr);
+  assert.equal(before.stderr.match(/\[FAIL\]/g)?.length, 5, before.stderr);
   assert.match(before.stderr, /fast-coder.*magpie-library/);
   assert.match(before.stderr, /agents --fix/);
   for (const file of fs.readdirSync(agents)) assert.equal(fs.readFileSync(path.join(agents, file), 'utf8'), role);
@@ -120,11 +120,13 @@ test('十个预设仅有 Magpie 模型时自检指出来源，显式同步后全
   const fixed = fixAgents();
   assert.equal(fixed.status, 0, fixed.stderr);
   const report = JSON.parse(fixed.stdout);
-  assert.equal(report.ok_count, 10);
+  assert.equal(report.ok_count, 4);
   assert.equal(report.fallback_count, 0);
+  const expectedModels = new Map(library.subagents.map((agent) => [agent.name, agent.model]));
   for (const agent of report.agents) {
     assert.equal(agent.model_source, 'toml');
-    assert.equal(agent.model, 'auto/gpt-6.2-sol');
+    assert.equal(agent.model, expectedModels.get(agent.name));
+    assert.match(fs.readFileSync(agent.file, 'utf8'), new RegExp(`^model\\s*=\\s*['"]${agent.model.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&')}['"]`, 'm'));
     assert.ok(fs.readFileSync(agent.file, 'utf8').includes(role));
   }
   const after = verify();

@@ -8,6 +8,7 @@ import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   MAX_TASK_ATTEMPTS,
+  judgeBudgetId,
   createTaskAttempt,
   captureSnapshot,
   loadWorkspaceDefaultIgnores,
@@ -73,6 +74,7 @@ function parseScopeArg(scopeRaw, workspaceDir = '') {
 
 const loadIndex = () => loadIndexFile(INDEX_PATH);
 const saveIndex = (index) => saveIndexFile(INDEX_PATH, index);
+const withIndexLock = (fn) => withKernelLock(`${INDEX_PATH}.lock`, fn);
 const scanActiveTasks = () => { ensureDir(ACTIVE_DIR); return scanActiveTasksDir(ACTIVE_DIR, LOGS_DIR); };
 const summarizeTask = (task) => { if (!task) return null; const { _updatedMs, ...rest } = task; return rest; };
 
@@ -97,22 +99,24 @@ function buildPlanSkeleton({ taskId, title, workspace, scope, template = 'impl' 
 }
 
 function pruneSupersededWorkspaceTasks(workspaceKey, nextTaskId, now) {
-  const cleanedStalePlans = [], supersededBlockedTasks = [];
+  const cleanedStalePlans = [], supersededBlockedTasks = [], supersededTasks = [];
   const nowMs = Date.parse(now) || Date.now();
   const staleCutoffMs = nowMs - STALE_EMPTY_PLAN_MS;
   for (const item of scanActiveTasks()) {
     if (item.workspace_key !== workspaceKey || item.task_id === nextTaskId) continue;
     const oldStatePath = path.join(ACTIVE_DIR, `${item.task_id}.state.json`);
     const oldPlanPath = path.join(ACTIVE_DIR, `${item.task_id}.md`);
+    let updatedMs = Date.parse(item.updated_at || item.created_at || '');
+    if (!Number.isFinite(updatedMs)) { try { updatedMs = fs.statSync(oldStatePath).mtimeMs; } catch { updatedMs = nowMs; } }
     if (item.phase === 'PLAN' && Number(item.attempt || 0) === 0) {
-      let updatedMs = Date.parse(item.updated_at || item.created_at || '');
-      if (!Number.isFinite(updatedMs)) { try { updatedMs = fs.statSync(oldStatePath).mtimeMs; } catch { updatedMs = nowMs; } }
       if (updatedMs > staleCutoffMs) continue;
       const state = readJsonSafe(oldStatePath);
       if (!state?.skeleton_sha256 || !isExistingFile(oldPlanPath) || sha256File(oldPlanPath) !== state.skeleton_sha256 || fs.statSync(oldPlanPath).mtimeMs > staleCutoffMs) continue;
       cleanedStalePlans.push(item.task_id);
     }
-    if (item.phase === 'BLOCKED' || cleanedStalePlans.includes(item.task_id)) {
+    const superseded = item.phase === 'BLOCKED' || item.phase === 'FIX_REQUIRED' || item.phase === 'READY_FOR_ACCEPT'
+      || (item.phase === 'EXEC' && (Number(item.attempt || 0) >= MAX_TASK_ATTEMPTS || updatedMs <= staleCutoffMs));
+    if (superseded || cleanedStalePlans.includes(item.task_id)) {
       ensureDir(ARCHIVE_DIR);
       const rawState = readJsonSafe(oldStatePath, null);
       if (rawState && typeof rawState === 'object') {
@@ -123,9 +127,10 @@ function pruneSupersededWorkspaceTasks(workspaceKey, nextTaskId, now) {
       if (fs.existsSync(oldPlanPath)) moveFileSafe(oldPlanPath, path.join(ARCHIVE_DIR, `${item.task_id}.md`));
       cleanupTaskDerivedArtifacts(item.task_id);
       if (item.phase === 'BLOCKED') supersededBlockedTasks.push(item.task_id);
+      if (superseded) supersededTasks.push(item.task_id);
     }
   }
-  return { cleanedStalePlans, supersededBlockedTasks };
+  return { cleanedStalePlans, supersededBlockedTasks, supersededTasks };
 }
 
 function moveFileSafe(src, dst) {
@@ -134,7 +139,7 @@ function moveFileSafe(src, dst) {
   catch { fs.copyFileSync(src, dst); try { fs.unlinkSync(src); } catch {} }
 }
 
-function cmdInit(flags) {
+async function cmdInit(flags) {
   const rawDir = flags.dir;
   if (!rawDir || typeof rawDir !== 'string') fail('MISSING_DIR', 'init 命令必须提供 --dir <目标目录>。');
   if (!fs.existsSync(rawDir)) fail('DIR_NOT_FOUND', `目标目录不存在: ${rawDir}`);
@@ -179,10 +184,21 @@ function cmdInit(flags) {
   if (rawMode && rawMode !== 'exec' && rawMode !== 'queue') fail('INVALID_EXECUTION_MODE', `不支持的 --mode 参数: ${flags.mode}`);
   const codexThreadId = typeof flags.thread === 'string' ? flags.thread.trim() : '';
   const executionMode = rawMode || (codexThreadId ? 'queue' : 'exec');
+  const candidates = scanActiveTasks().filter(item => item.workspace_key === workspaceKey);
+  let parent;
+  if (flags['parent-task'] !== undefined) {
+    parent = candidates.find(item => item.task_id === flags['parent-task']);
+    if (!parent) fail('INVALID_PARENT_TASK', '接力任务必须指定同工作区的有效活动任务单。', {}, 2);
+  } else {
+    const family = id => id.replace(/-v\d+(?:-\d+)?$/, '');
+    parent = candidates.find(item => family(taskId) === family(item.task_id) && /-v\d+(?:-\d+)?$/.test(taskId));
+  }
+  const lineage = parent ? { parent_task_id: parent.task_id, judge_budget_id: judgeBudgetId(parent) } : {};
 
   const snapshot = captureSnapshot(workspace, { ignorePaths, workspaceDefaultIgnores, scope, retainReviewText: true });
   writeJson(baselinePath, { task_id: taskId, workspace, workspace_key: workspaceKey, ...snapshot });
   const stateData = {
+    ...lineage,
     task_id: taskId, title, template, workspace, workspace_key: workspaceKey,
     phase: 'PLAN', attempt: 0, attempt_started_at: null, route_decision: 'PENDING',
     same_attempt_impl_fix_count: 0, same_attempt_impl_fix_token: '',
@@ -196,15 +212,18 @@ function cmdInit(flags) {
   writeUtf8(planPath, initialPlan);
   if (!planFile) stateData.skeleton_sha256 = sha256File(planPath);
   writeJson(statePath, stateData);
-  const { cleanedStalePlans, supersededBlockedTasks } = pruneSupersededWorkspaceTasks(workspaceKey, taskId, now);
-  const index = loadIndex(); index.latestTaskId = taskId; index.byWorkspace[workspaceKey] = taskId; saveIndex(index);
+  const { cleanedStalePlans, supersededBlockedTasks, supersededTasks } = pruneSupersededWorkspaceTasks(workspaceKey, taskId, now);
+  await withIndexLock(() => {
+    const index = loadIndex(); index.latestTaskId = taskId; index.byWorkspace[workspaceKey] = taskId; saveIndex(index);
+  });
   succeed({
+    ...lineage,
     action: 'init', task_id: taskId, title, template, workspace, workspace_key: workspaceKey, phase: 'PLAN',
     codex_thread_id: codexThreadId, execution_mode: executionMode,
     ignore_paths: [...new Set([...workspaceDefaultIgnores, ...ignorePaths])],
     plan_path: planPath, state_path: statePath, verify_log_path: verifyLogPath,
     judge_report_path: judgeReportPath, baseline_path: baselinePath, worker_summary_path: workerSummaryPath,
-    cleaned_stale_plans: cleanedStalePlans, superseded_blocked_tasks: supersededBlockedTasks,
+    cleaned_stale_plans: cleanedStalePlans, superseded_blocked_tasks: supersededBlockedTasks, superseded_tasks: supersededTasks,
     file_count: snapshot.file_count, truncated: snapshot.truncated, leaked_harness_files: snapshot.leaked_harness_files,
   });
 }
@@ -218,7 +237,7 @@ export async function updateTaskStatus(flags) {
   const res = resolveTask(flags, 'exec');
   const task = res.task;
   const stateLockPath = path.join(LOGS_DIR, `${task.task_id}.state.lock`);
-  return await withKernelLock(stateLockPath, () => {
+  return await withKernelLock(stateLockPath, async () => {
   const rawState = readJsonSafe(task.state_path, null);
   if (!rawState || typeof rawState !== 'object') fail('STATE_READ_FAILED', `状态文件不存在或损坏: ${task.state_path}`, { task_id: task.task_id });
   if ((flags['expected-token'] !== undefined && rawState.execution_token !== flags['expected-token']) ||
@@ -309,9 +328,11 @@ export async function updateTaskStatus(flags) {
   if (pendingPlanScope && isExistingFile(task.plan_path)) {
     writeUtf8(task.plan_path, updatePlanScopeSection(readUtf8(task.plan_path), pendingPlanScope, '', now, task.workspace, true));
   }
-  const index = loadIndex(); index.latestTaskId = task.task_id;
-  if (task.workspace_key) index.byWorkspace[task.workspace_key] = task.task_id;
-  saveIndex(index);
+  await withIndexLock(() => {
+    const index = loadIndex(); index.latestTaskId = task.task_id;
+    if (task.workspace_key) index.byWorkspace[task.workspace_key] = task.task_id;
+    saveIndex(index);
+  });
   return {
     action: 'status', task_id: task.task_id, phase: rawState.phase, attempt: rawState.attempt,
     execution_token: rawState.execution_token || '', attempt_started_at: rawState.attempt_started_at || '',
@@ -386,10 +407,11 @@ function updatePlanScopeSection(planText, addedEntries, reason, now, workspaceDi
   return updated;
 }
 
-export function scopeAddCore({ task, dir, add, reason = '' } = {}) {
+export async function scopeAddCore({ task, dir, add, reason = '' } = {}) {
   const res = resolveTaskCoreLib({ task, dir, role: 'accept', paths: getHarnessPaths(), kitRoot: KIT_ROOT });
   if (!res.ok) return { ok: false, code: res.code, message: res.message, exit_code: res.exitCode || 1 };
   const t = res.task;
+  return await withKernelLock(path.join(LOGS_DIR, `${t.task_id}.state.lock`), async () => {
   const candidateAdd = parseScopeArg(add, t.workspace);
   if (!candidateAdd.length) return { ok: false, code: 'MISSING_ADD_SCOPE', message: 'scope-add 命令必须提供 --add <新增相对路径逗号列表>。', exit_code: 1 };
   const now = new Date().toISOString();
@@ -419,34 +441,42 @@ export function scopeAddCore({ task, dir, add, reason = '' } = {}) {
   }
   writeJson(t.state_path, rawState);
   writeUtf8(t.plan_path, updatePlanScopeSection(existingPlan, mergedScope, reason, now, t.workspace, true));
-  const index = loadIndex(); index.latestTaskId = t.task_id;
-  if (t.workspace_key) index.byWorkspace[t.workspace_key] = t.task_id;
-  saveIndex(index);
+  await withIndexLock(() => {
+    const index = loadIndex(); index.latestTaskId = t.task_id;
+    if (t.workspace_key) index.byWorkspace[t.workspace_key] = t.task_id;
+    saveIndex(index);
+  });
   return { ok: true, action: 'scope-add', task_id: t.task_id, scope: mergedScope, added: addedEntries, reason, plan_path: t.plan_path, state_path: t.state_path, updated_at: now };
+  });
 }
 
-function cmdScopeAdd(flags) {
-  const out = scopeAddCore({ task: flags.task, dir: flags.dir, add: flags.add || flags.scope || '', reason: typeof flags.reason === 'string' ? flags.reason.trim() : '' });
+async function cmdScopeAdd(flags) {
+  const out = await scopeAddCore({ task: flags.task, dir: flags.dir, add: flags.add || flags.scope || '', reason: typeof flags.reason === 'string' ? flags.reason.trim() : '' });
   if (!out.ok) fail(out.code, out.message, {}, out.exit_code || 1);
   succeed(out);
 }
 
-function cmdReject(flags) {
+async function cmdReject(flags) {
   const reason = typeof flags.reason === 'string' ? flags.reason.trim() : '';
   if (!reason) fail('MISSING_REASON', 'reject 命令必须提供 --reason <打回原因与整改要求>。');
   const { task } = resolveTask(flags, 'accept');
-  const now = new Date().toISOString();
-  const existingPlan = fs.existsSync(task.plan_path) ? readUtf8(task.plan_path) : `# ${task.title || task.task_id}\n`;
-  writeUtf8(task.plan_path, `${existingPlan.replace(/\s*$/, '')}\n\n## 验收打回整改项 (${now})\n- ${reason}\n`);
-  const rawState = readJsonSafe(task.state_path, null);
-  if (!rawState || typeof rawState !== 'object') fail('STATE_READ_FAILED', `状态文件不存在或损坏: ${task.state_path}`, { task_id: task.task_id });
-  rawState.phase = 'BLOCKED'; rawState.route_decision = 'IMPL_FIX'; rawState.rejection_reason = reason; rawState.updated_at = now;
-  rawState.phase = task.attempt >= MAX_TASK_ATTEMPTS ? 'BLOCKED' : 'FIX_REQUIRED';
-  writeJson(task.state_path, rawState);
-  const index = loadIndex(); index.latestTaskId = task.task_id;
-  if (task.workspace_key) index.byWorkspace[task.workspace_key] = task.task_id;
-  saveIndex(index);
-  succeed({ action: 'reject', task_id: task.task_id, phase: rawState.phase, attempt: rawState.attempt, route_decision: rawState.route_decision, rejection_reason: reason, plan_path: task.plan_path, state_path: task.state_path });
+  const result = await withKernelLock(path.join(LOGS_DIR, `${task.task_id}.state.lock`), async () => {
+    const now = new Date().toISOString();
+    const existingPlan = fs.existsSync(task.plan_path) ? readUtf8(task.plan_path) : `# ${task.title || task.task_id}\n`;
+    const rawState = readJsonSafe(task.state_path, null);
+    if (!rawState || typeof rawState !== 'object') fail('STATE_READ_FAILED', `状态文件不存在或损坏: ${task.state_path}`, { task_id: task.task_id });
+    writeUtf8(task.plan_path, `${existingPlan.replace(/\s*$/, '')}\n\n## 验收打回整改项 (${now})\n- ${reason}\n`);
+    rawState.route_decision = 'IMPL_FIX'; rawState.rejection_reason = reason; rawState.updated_at = now;
+    rawState.phase = Number(rawState.attempt) >= MAX_TASK_ATTEMPTS ? 'BLOCKED' : 'FIX_REQUIRED';
+    writeJson(task.state_path, rawState);
+    await withIndexLock(() => {
+      const index = loadIndex(); index.latestTaskId = task.task_id;
+      if (task.workspace_key) index.byWorkspace[task.workspace_key] = task.task_id;
+      saveIndex(index);
+    });
+    return { action: 'reject', task_id: task.task_id, phase: rawState.phase, attempt: rawState.attempt, route_decision: rawState.route_decision, rejection_reason: reason, plan_path: task.plan_path, state_path: task.state_path };
+  });
+  succeed(result);
 }
 
 function countRecentArchived(workspaceKey, withinMs = 24 * 60 * 60 * 1000) {
@@ -514,10 +544,11 @@ function cleanupTaskDerivedArtifacts(taskId) {
   return cleaned;
 }
 
-export function archiveTaskCore({ task, dir } = {}) {
+export async function archiveTaskCore({ task, dir } = {}) {
   const res = resolveTaskCoreLib({ task, dir, role: 'accept', paths: getHarnessPaths(), kitRoot: KIT_ROOT });
   if (!res.ok) return { ok: false, code: res.code, message: res.message, exit_code: res.exitCode || 1 };
   const t = res.task;
+  return await withKernelLock(path.join(LOGS_DIR, `${t.task_id}.state.lock`), async () => {
   const acceptance = collectAcceptanceGateLib(t, { includeGit: true, runtimeDir: RUNTIME_DIR });
   const { _meta: _vMeta, ...publicVerify } = acceptance.verify;
   const { _meta: _jMeta, ...publicJudge } = acceptance.judge;
@@ -561,7 +592,7 @@ export function archiveTaskCore({ task, dir } = {}) {
     }
   }
   if (index.latestTaskId === t.task_id) index.latestTaskId = remaining.length > 0 ? remaining[0].task_id : null;
-  saveIndex(index);
+  await withIndexLock(() => saveIndex(index));
   const recentArchivedCount = countRecentArchived(t.workspace_key);
   return {
     ok: true, action: 'archive', task_id: t.task_id, phase: 'ACCEPTED', archived_plan: dstPlan, archived_state: dstState,
@@ -570,10 +601,11 @@ export function archiveTaskCore({ task, dir } = {}) {
     session_switch_hint: recentArchivedCount >= 2 ? `当前工作区近 24 小时已连续归档 ${recentArchivedCount} 个任务，建议新开干净会话或执行 /compact 以防上下文膨胀。` : '',
     exit_code: 0,
   };
+  });
 }
 
-function cmdArchive(flags) {
-  const out = archiveTaskCore({ task: flags.task, dir: flags.dir });
+async function cmdArchive(flags) {
+  const out = await archiveTaskCore({ task: flags.task, dir: flags.dir });
   if (!out.ok) fail(out.code, out.message, out, out.exit_code || 1);
   succeed(out);
 }
@@ -713,11 +745,12 @@ function readGitFileDiff(workspace, rel, maxLines, expectedSha256, currentText) 
   return null;
 }
 
-function buildReviewPack({ task, diffLines = 60 } = {}) {
+function buildReviewPack({ task, diffLines = 120 } = {}) {
   const acceptance = collectAcceptanceGateLib(task, { includeGit: true, runtimeDir: RUNTIME_DIR });
   const { inspection } = acceptance;
   const changed = [...(inspection.changes.added || []), ...(inspection.changes.modified || []), ...(inspection.changes.deleted || [])];
   const snippets = [];
+  let completeDiffs = 0;
   for (const rel of changed.slice(0, 12)) {
     if (isSensitiveReviewPath(rel)) {
       snippets.push(`### ${rel}\n（省略差异：敏感路径受保护）`);
@@ -744,6 +777,7 @@ function buildReviewPack({ task, diffLines = 60 } = {}) {
       continue;
     }
     const { preview, omitted } = diff;
+    if (!omitted) completeDiffs++;
     const fence = markdownFenceFor(preview);
     snippets.push(`### ${rel}\n${fence}diff\n${preview}\n${fence}${omitted ? `\n（省略 ${omitted} 行）` : ''}`);
   }
@@ -754,11 +788,12 @@ function buildReviewPack({ task, diffLines = 60 } = {}) {
   writeUtf8(packPath, [
     `# ${task.task_id} 最小审查包 (Diff-Only Review Pack)`, '',
     `- Workspace: \`${task.workspace}\``, `- Scope: ${(inspection.effectiveScope || []).join(', ') || '(无)'}`,
+    `- Changed Files Count: ${changed.length}`,
     `- Scope Violations: ${inspection.scopeViolations.length}`, `- Verify Valid: ${acceptance.verify?.valid === true}`, '',
     '## 变更文件列表', ...(changed.length ? changed.map((f) => `- \`${f}\``) : ['- (无变更)']), '',
     '## 变更摘要片段', ...snippets, '', '## Verify 证据摘要', verifyFence, verifyTail, verifyFence,
   ].join('\n'));
-  return { ok: true, action: 'review-pack', task_id: task.task_id, review_pack_path: packPath, changed_files: changed, scope_violations: inspection.scopeViolations, verify_valid: acceptance.verify?.valid === true };
+  return { ok: true, action: 'review-pack', task_id: task.task_id, review_pack_path: packPath, changed_files: changed, diff_complete: completeDiffs === changed.length, scope_violations: inspection.scopeViolations, verify_valid: acceptance.verify?.valid === true };
 }
 
 async function main() {
@@ -769,9 +804,9 @@ async function main() {
     case 'resolve': return cmdResolve(flags);
     case 'status': return succeed(await updateTaskStatus(flags));
     case 'inspect': return cmdInspect(flags);
-    case 'reject': return cmdReject(flags);
-    case 'scope-add': return cmdScopeAdd(flags);
-    case 'archive': return cmdArchive(flags);
+    case 'reject': return await cmdReject(flags);
+    case 'scope-add': return await cmdScopeAdd(flags);
+    case 'archive': return await cmdArchive(flags);
     case 'list': return cmdList();
     case 'doctor': return outJson(runDoctor({ pruneDays: flags['prune-days'] || 7 }));
     case 'repomap': {
@@ -782,7 +817,7 @@ async function main() {
     }
     case 'review-pack': {
       const { task } = resolveTask(flags, 'accept');
-      return outJson(buildReviewPack({ task, diffLines: Number(flags['diff-lines']) > 0 ? Number(flags['diff-lines']) : 60 }));
+      return outJson(buildReviewPack({ task, diffLines: Number(flags['diff-lines']) > 0 ? Number(flags['diff-lines']) : 120 }));
     }
     default:
       fail('UNKNOWN_COMMAND', `未知子命令: ${command || '(空)'}。支持: init | resolve | status | inspect | reject | scope-add | archive | list | doctor | repomap | review-pack`);

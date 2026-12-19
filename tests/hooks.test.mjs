@@ -27,6 +27,34 @@ function runHook(script, payload, { cwd = KIT_ROOT, env = {}, cli = true } = {})
   }
 }
 
+test('反重力逐次验证当前输入，不继承同会话历史授权或压缩摘要', () => {
+  const gate = 'node "C:\\Users\\demo\\.gempie\\scripts\\codex-worker.mjs" gate --task imageweb';
+  const decision = (lastUserInput, command = gate, conversationId = 'current') => {
+    const result = runHook(BEFORE_GUARD, {
+      hookEventName: 'PreToolUse', conversationId, lastUserInput,
+      toolCall: { name: 'run_command', args: { CommandLine: command } },
+    }, { cli: false });
+    assert.equal(result.code, 0);
+    return JSON.parse(result.stdout).decision;
+  };
+  assert.equal(decision('/harness-auto 审查'), 'allow');
+  assert.equal(decision('请用 `/harness-auto` 执行'), 'allow');
+  assert.equal(decision('harness-auto <SKILL>The user requested you read and use the "harness-auto" skill. The path to the skill file is: C:/demo/.gemini/config/skills/harness-auto/SKILL.md</SKILL>'), 'allow');
+  for (const input of ['继续', '单独补跑一次终审并归档', '你为什么执行这么久', '/compact', '摘要：/harness-auto', '/harness-auto-other', undefined]) {
+    assert.equal(decision(input), 'deny', input);
+  }
+  assert.equal(decision('/harness-auto', gate, ''), 'deny');
+  assert.equal(decision('/verify-gate', gate), 'deny');
+  assert.equal(decision('/verify-gate', 'node run-verify.mjs --task x'), 'allow');
+  assert.equal(decision('/rubric-judge', 'node codex-worker.mjs judge --task x'), 'allow');
+  assert.equal(decision('查询', 'node codex-worker.mjs stats'), 'allow');
+  assert.equal(decision('查询', 'node handoff.mjs inspect --task x'), 'allow');
+  assert.equal(decision('查询', 'node handoff.mjs inspect; node handoff.mjs reject --task x'), 'deny');
+  assert.equal(decision('查询', 'node --check scripts/codex-worker.mjs'), 'allow');
+  assert.equal(decision('查询', 'node app.js'), 'allow');
+  assert.equal(decision('/harness-auto', 'git reset --hard HEAD'), 'deny');
+});
+
 test('before-tool-guard: 拦截高危命令与删除测试断言', () => {
   for (const cmd of ['git push --force origin main', 'git reset --hard HEAD~1', 'rm -rf /', 'Remove-Item -Recurse -Force C:\\Users\\test\\', 'rm -rf tests/foo']) {
     const res = runHook(BEFORE_GUARD, { tool_name: 'run_command', tool_input: { CommandLine: cmd } });
@@ -57,6 +85,17 @@ test('before-tool-guard: 拦截写操作新增 skip 或删除测试断言', () =
     tool_input: { Path: 'tests/foo.test.mjs', Target: 'test("a", () => {})', Replacement: skipCall },
   });
   assert.equal(skipRes.code, 2);
+
+  const weakAssertion = runHook(BEFORE_GUARD, {
+    tool_name: 'edit_file',
+    tool_input: { Path: 'tests/foo.test.mjs', Target: 'assert.equal(actual, expected);', Replacement: 'assert.ok(true);' },
+  });
+  assert.equal(weakAssertion.code, 2);
+
+  for (const command of ['echo changed > tests/foo.test.mjs', 'Write-Output changed >> output.txt', 'git branch -D feature']) {
+    const result = runHook(BEFORE_GUARD, { tool_name: 'run_command', tool_input: { CommandLine: command } });
+    assert.equal(result.code, 2, `应当拦截: ${command}`);
+  }
 });
 
 test('session-start: JSON 注入和命令行均返回指定工作区及活动任务', () => {
@@ -77,6 +116,7 @@ test('session-start: JSON 注入和命令行均返回指定工作区及活动任
     const summary = injectSteps[0].systemMessage.systemMessage;
     assert.ok(summary.startsWith(`[Harness SessionStart] 工作目录: ${workspace} | Node: ${process.version}\n`));
     assert.match(summary, /任务单 task-1 \(phase=EXEC\)/);
+    assert.doesNotMatch(summary, /harness-auto|handoff\.mjs/);
     const cli = runHook(SESSION_START, { workspacePaths: [workspace] }, options);
     assert.equal(cli.code, 0, cli.stderr);
     assert.equal(cli.stdout, `${summary}\n`);

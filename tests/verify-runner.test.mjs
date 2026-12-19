@@ -193,3 +193,24 @@ for (const planMode of ['override', 'merge']) {
     }
   });
 }
+
+test('--full 强制忽略 changed-files 范围收窄，输出 full_mode: true', (context) => {
+  const root = workspace(context);
+  writeFile(path.join(root, 'go.mod'), 'module example\n');
+  writeFile(path.join(root, 'pkg', 'a.go'), 'package pkg\n');
+  const toolDir = path.join(root, 'bin');
+  writeFile(path.join(toolDir, process.platform === 'win32' ? 'go.cmd' : 'go'), '');
+  const prevPath = process.env.PATH;
+  try {
+    const out = runNode(runner, ['--dir', root, '--changed-files', 'pkg/a.go', '--full', '--dry-run'], {
+      env: { PATH: `${toolDir}${path.delimiter}${prevPath || ''}` },
+    });
+    assert.equal(out.status, 0, out.stderr || out.stdout);
+    const parsed = JSON.parse(out.stdout);
+    assert.equal(parsed.full_mode, true);
+    assert.equal(parsed.parallel_checks[0].incremental_go_packages, undefined);
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+  }
+});

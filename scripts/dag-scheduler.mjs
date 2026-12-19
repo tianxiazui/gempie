@@ -4,6 +4,8 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  MAX_TASK_ATTEMPTS,
+  reserveJudgeCalls,
   matchesScopeEntry,
   resolveTaskCore,
   ensureDir,
@@ -21,12 +23,13 @@ import { runPreJudgeChecksAsync } from './pre-judge-check.mjs';
 import {
   acquireAppServerEndpoint,
   buildCodexArgs,
+  collectSlimCodexArgs,
+  buildScopePrefetchContext,
   ensureSlimCodexConfig,
   parseJudgeEvidence,
   recordWorkerTelemetry,
   runAppServerWorker,
   runCodexStreaming,
-  runDirectHttpWorker,
   selectExecutionChannel,
 } from './worker-runtime.mjs';
 
@@ -250,7 +253,7 @@ export function normalizeDagNodes(dag = {}, fallbackSpecs = [], defaultAgent = '
           (node.id !== undefined && !String(node.id ?? '').trim()) ||
           (node.deps !== undefined && !Array.isArray(node.deps)) ||
           (node.scope !== undefined && (!Array.isArray(node.scope) || node.scope.some((item) => typeof item !== 'string' || !item.trim()))) ||
-          (node.channel !== undefined && !['auto', 'exec', 'http', 'app-server'].includes(node.channel))) invalidPlan('节点 spec、scope、channel 或 deps 无效。');
+          (node.channel !== undefined && !['auto', 'exec', 'app-server'].includes(node.channel))) invalidPlan('节点 spec、scope、channel 或 deps 无效。');
     }
     return dag.nodes.map((n, idx) => ({
       id: String(n.id ?? `node-${idx + 1}`),
@@ -316,6 +319,11 @@ export function validateWorkerPlans(nodes, allowOverlap = false) {
   }
 }
 
+const SLICE_BUDGET_BY_AGENT = {
+  'fast-coder': { maxFiles: 2, maxBytes: 3072 },
+  'dev-worker': { maxFiles: 4, maxBytes: 8192 },
+};
+
 export function planWorkerBatches(workers, config, allowCoarseSlice) {
   const warnings = [];
   const batches = new Map();
@@ -323,16 +331,17 @@ export function planWorkerBatches(workers, config, allowCoarseSlice) {
     const key = JSON.stringify([...worker.deps].sort());
     if (!batches.has(key)) batches.set(key, []);
     batches.get(key).push(worker);
-    const agent = worker.agent_preset?.name;
-    if (worker.logical_sandbox === 'read-only' || (agent && agent !== 'fast-coder')) continue;
+    const agent = worker.agent_preset?.name || 'fast-coder';
+    const budget = worker.logical_sandbox === 'read-only' ? null : SLICE_BUDGET_BY_AGENT[agent];
+    if (!budget) continue;
     const files = new Set(worker.scope_entries.map(normalizeScopeToken)).size;
     const bytes = fs.statSync(worker.spec_file).size;
-    if (files >= 2 || bytes >= 3072) {
-      warnings.push({ id: worker.id, scope_count: files, spec_bytes: bytes, too_coarse: files > 2 || bytes > 3072 });
+    if (files >= budget.maxFiles || bytes >= budget.maxBytes) {
+      warnings.push({ id: worker.id, agent, scope_count: files, spec_bytes: bytes, too_coarse: files > budget.maxFiles || bytes > budget.maxBytes });
     }
   }
   if (!allowCoarseSlice && warnings.some((warning) => warning.too_coarse)) {
-    return { ok: false, exit_code: 2, code: 'SLICE_TOO_COARSE', message: '微切片最多允许 2 个文件、3 KiB 规格正文。', slice_warnings: warnings };
+    return { ok: false, exit_code: 2, code: 'SLICE_TOO_COARSE', message: '切片过粗：fast-coder 最多 2 文件 / 3 KiB，dev-worker 最多 4 文件 / 8 KiB。', slice_warnings: warnings };
   }
   const configured = config.max_concurrent;
   let maximum = 0;
@@ -371,12 +380,16 @@ export async function runDagNodes({
     let active = 0;
     const launch = (node) => {
       active++;
-      const execute = () => limiter.run(async ({ onRateLimit }) => {
+      const execute = (batchOnRateLimit = null) => limiter.run(async ({ onRateLimit: globalOnRateLimit }) => {
+        const notifyRateLimit = () => {
+          globalOnRateLimit();
+          batchOnRateLimit?.();
+        };
         if (aborted || node.deps.some((id) => results.get(id)?.exit_code !== 0)) return { id: node.id, skipped: true, exit_code: 130 };
         const mode = node.sandbox === 'read-only' ? 'read' : 'write';
         const release = await leaseTable.acquire(node.scope, mode);
         try {
-          return await runNodeFn(node, { onRateLimit });
+          return await runNodeFn(node, { onRateLimit: notifyRateLimit });
         } finally {
           release();
         }
@@ -387,7 +400,7 @@ export async function runDagNodes({
         if (!batchLimiters.has(key)) batchLimiters.set(key, new AimdConcurrencyLimiter(node.worker.batch_limit));
         batch = batchLimiters.get(key);
       }
-      (batch ? batch.run(execute) : execute()).then((res) => {
+      (batch ? batch.run(({ onRateLimit }) => execute(onRateLimit)) : execute()).then((res) => {
         results.set(node.id, res);
         active--;
         if (res.exit_code !== 0 && failFast) aborted = true;
@@ -403,7 +416,7 @@ export async function runDagNodes({
         aborted = true;
         firstError ??= err;
         active--;
-        if (active === 0) rejectAll(err);
+        if (active === 0) rejectAll(firstError);
       });
     };
 
@@ -415,6 +428,7 @@ export async function runDagNodes({
     results: nodes.map((n) => results.get(n.id) || { id: n.id, exit_code: 130, skipped: true }),
     peak_in_flight: limiter.peakInFlight,
     backoff_events: limiter.backoffEvents,
+    batch_backoff_events: [...batchLimiters.values()].reduce((total, item) => total + item.backoffEvents, 0),
     final_window: limiter.window,
   };
 }
@@ -429,16 +443,20 @@ export async function executeWorkerPool({
   task = null,
   maxConcurrent = 10,
   channel = 'auto',
-  gatewayUrl = 'http://127.0.0.1:3425',
   codexBin = '',
   codexHome = '',
-  timeoutSec = 900,
+  timeoutSec = undefined,
   stallTimeoutSec = 120,
   ttftTimeoutSec = 60,
   quotaRetryDelayMs = 1500,
   quiet = false,
   actionName = 'parallel',
 }) {
+  if (!codexBin?.bin) {
+    throw Object.assign(new Error('未检测到可用 codex 可执行文件，无法派发原生 Codex Worker。'), {
+      workflowCode: 'CODEX_BINARY_NOT_FOUND',
+    });
+  }
   const nodes = workers.map((w, idx) => ({
     id: w.id || w.label || `W${idx + 1}`,
     agent: w.agent_preset?.name || 'worker',
@@ -452,26 +470,29 @@ export async function executeWorkerPool({
 
   const nodeChannels = new Map(nodes.map((n) => [n.id, selectExecutionChannel({
     channel: n.channel,
-    sandbox: n.sandbox,
-    agentName: n.agent,
     codexInfo: codexBin,
-    workDir,
-    scopeEntries: n.scope,
   })]));
+  const judgeCount = nodes.filter(node => actionName === 'judge' || node.agent === 'code-reviewer').length;
+  if (task && judgeCount) {
+    const budget = await reserveJudgeCalls(task, judgeCount);
+    if (!budget.ok) return budget;
+  }
 
   const appServerEndpoints = new Map();
+  let slimConfigPath = '';
   const neededSandboxes = new Set();
   for (const n of nodes) {
-    const ch = nodeChannels.get(n.id);
-    if (ch === 'app-server' || (n.channel === 'auto' && n.sandbox !== 'read-only' && !codexBin?.is_override)) {
+    if (nodeChannels.get(n.id) === 'app-server') {
       neededSandboxes.add(n.worker.sandbox || 'workspace-write');
     }
   }
-  if (neededSandboxes.size > 0 && codexBin?.bin && nodes.some((n) => nodeChannels.get(n.id) === 'app-server')) {
-    ensureSlimCodexConfig(codexHome);
+  if (codexBin?.bin) {
+    slimConfigPath = ensureSlimCodexConfig(codexHome);
+  }
+  if (neededSandboxes.size > 0 && codexBin?.bin) {
     for (const sb of neededSandboxes) {
-      const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: sb, codexHome });
-      if (ws) appServerEndpoints.set(sb, ws);
+      const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: sb, codexHome, slimConfigPath });
+      appServerEndpoints.set(sb, ws || '');
     }
   }
 
@@ -482,19 +503,21 @@ export async function executeWorkerPool({
     runNodeFn: async (node, { onRateLimit }) => {
       const w = node.worker;
       const chosenChannel = nodeChannels.get(node.id);
+      const effectiveTimeoutSec = timeoutSec !== undefined ? timeoutSec : (Number.isFinite(w.timeout_sec) ? w.timeout_sec : 600);
       const runCliWithChannel = async (useAppServer) => {
+        const prefetch = w.defer_prefetch ? buildScopePrefetchContext(workDir, w.scope_entries) : '';
+        const input = prefetch ? `${w.prompt_input}\n\n${prefetch}` : w.prompt_input;
         let remoteWsUrl = '';
         if (useAppServer && codexBin?.bin) {
           if (!appServerEndpoints.has(w.sandbox)) {
-            ensureSlimCodexConfig(codexHome);
-            const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: w.sandbox, codexHome });
-            if (ws) appServerEndpoints.set(w.sandbox, ws);
+            const ws = await acquireAppServerEndpoint(codexBin.bin, { cwd: workDir, sandbox: w.sandbox, codexHome, slimConfigPath });
+            appServerEndpoints.set(w.sandbox, ws || '');
           }
           remoteWsUrl = appServerEndpoints.get(w.sandbox) || '';
           if (remoteWsUrl && typeof globalThis.WebSocket === 'function') {
             return runAppServerWorker(remoteWsUrl, {
               cwd: workDir,
-              input: w.prompt_input,
+              input,
               instructions: w.agent_preset?.developer_instructions || '',
               model: w.model_for_cli,
               effort: w.effective_effort,
@@ -506,9 +529,10 @@ export async function executeWorkerPool({
               summaryFile: w.attempt_summary_file,
               runLogFile: w.attempt_run_log_file,
               quiet,
-              timeoutSec,
+              timeoutSec: effectiveTimeoutSec,
               stallTimeoutSec,
               ttftTimeoutSec,
+              codexVersion: codexBin?.version || '',
               onRateLimit,
             });
           }
@@ -526,49 +550,31 @@ export async function executeWorkerPool({
           summaryFile: w.attempt_summary_file,
           remoteWsUrl: '',
           ignoreUserConfig: false,
+          configArgs: collectSlimCodexArgs(slimConfigPath),
         });
         return runCodexStreaming(codexBin.bin, args, {
           cwd: workDir,
-          input: [w.agent_preset?.developer_instructions, w.prompt_input].filter(Boolean).join('\n\n'),
+          input: [w.agent_preset?.developer_instructions, input].filter(Boolean).join('\n\n'),
           runLogFile: w.attempt_run_log_file,
           quiet,
           sandbox: w.sandbox,
           channel: 'exec',
-          timeoutSec,
+          timeoutSec: effectiveTimeoutSec,
           stallTimeoutSec,
           ttftTimeoutSec,
+          codexHome,
+          onRateLimit,
         });
       };
 
-      const runHttp = () => {
-        return runDirectHttpWorker({
-          gatewayUrl,
-          model: w.effective_model === 'inherit' ? 'auto/gpt-6.3-astra' : w.effective_model,
-          effort: w.effective_effort,
-          serviceTier: w.service_tier,
-          instructions: w.agent_preset?.developer_instructions || '',
-          input: w.prompt_input,
-          workDir,
-          summaryFile: w.attempt_summary_file,
-          runLogFile: w.attempt_run_log_file,
-          sandbox: w.logical_sandbox,
-          maxTurns: w.logical_sandbox === 'read-only' ? (actionName === 'judge' ? 18 : 16) : 8,
-          allowedScope: w.scope_entries,
-          timeoutSec,
-          onRetry: onRateLimit,
-        });
-      };
-
-      const retryQuota = async (result, retry, httpResult) => {
-        if (result.exit_code === 0 || (result.exit_code !== 75 && httpResult?.exit_code !== 75)) {
-          return result;
-        }
-        onRateLimit?.();
+      const retryQuota = async (result, retry) => {
+        if (result.exit_code !== 75) return result;
+        if (!result.rate_limit_notified) onRateLimit?.();
         if (quotaRetryDelayMs > 0) await delay(quotaRetryDelayMs);
         const next = await retry();
-        const retries_429 = (httpResult?.retries_429 || 0) + (result.retries_429 || 0) + 1 + (next.retries_429 || 0);
+        const retries_429 = (result.retries_429 || 0) + 1 + (next.retries_429 || 0);
         if (next.exit_code === 0) return { ...next, retries_429 };
-        const summary = next.summary || result.summary || httpResult?.summary || '';
+        const summary = next.summary || result.summary || '';
         const prefix = '[CODEX_INFRA_QUOTA]';
         return {
           ...next, retries_429, exit_code: 75,
@@ -576,22 +582,8 @@ export async function executeWorkerPool({
         };
       };
 
-      let res;
-      if (chosenChannel === 'http') {
-        res = await runHttp();
-        const shouldFallback = w.logical_sandbox === 'read-only'
-          ? res.exit_code !== 0
-          : res.exit_code === 2 && /HTTP 补丁无效/.test(res.summary || '');
-        if (node.channel === 'auto' && codexBin?.bin && shouldFallback) {
-          const runFallback = () => runCliWithChannel(!codexBin.is_override);
-          res = await retryQuota(await runFallback(), runFallback, res);
-        }
-      } else {
-        const runCli = () => runCliWithChannel(chosenChannel === 'app-server');
-        const fallbackToHttp = node.channel === 'auto' && chosenChannel === 'app-server' &&
-          w.logical_sandbox === 'read-only' && gatewayUrl;
-        res = await retryQuota(await runCli(), fallbackToHttp ? runHttp : runCli);
-      }
+      const runCli = () => runCliWithChannel(chosenChannel === 'app-server');
+      const res = await retryQuota(await runCli(), runCli);
 
       const judgeFields = actionName === 'judge' ? {
         judge_passed: res.exit_code === 0 && isExistingFile(w.attempt_summary_file) &&
@@ -631,7 +623,7 @@ export async function executeWorkerPool({
         summary_file: w.attempt_summary_file,
         run_log_file: w.attempt_run_log_file,
         telemetry: res.telemetry,
-        summary_preview: String(res.summary || '').slice(0, 600),
+        summary_preview: String(res.summary || '').slice(0, 2048),
       };
     },
   });
@@ -684,16 +676,16 @@ export async function runPipelineCore({
       judge_report_path: statusRes.judge_report_path,
     };
   }
-  async function markBlockedSafely(extraFlags = {}) {
+  async function transitionPhaseSafely(phase = 'BLOCKED', extraFlags = {}) {
     const latest = resolveTaskCore({ task: task.task_id });
     if (!latest.ok || latest.task.execution_token !== task.execution_token || latest.task.phase !== 'EXEC') {
       return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
     }
     try {
       await updateTaskStatus({
-        task: task.task_id, phase: 'BLOCKED',
-        'expected-token': task.execution_token, 'expected-phase': 'EXEC',
         ...extraFlags,
+        task: task.task_id, phase,
+        'expected-token': task.execution_token, 'expected-phase': 'EXEC',
       });
     } catch (err) {
       if (err?.workflowCode === 'STALE_TASK_ATTEMPT') {
@@ -702,10 +694,13 @@ export async function runPipelineCore({
       throw err;
     }
   }
+  function markBlockedSafely(extraFlags = {}) {
+    return transitionPhaseSafely('BLOCKED', extraFlags);
+  }
   if (workers.length) {
     const scopeUnion = workers.flatMap((worker) => worker.scope_entries);
     if (scopeUnion.length > 0 && (!task.scope || task.scope.length === 0)) {
-      const expanded = scopeAddCore({ task: task.task_id, add: [...new Set(scopeUnion)].join(','), reason: 'pipeline 自动汇总切片 Scope' });
+      const expanded = await scopeAddCore({ task: task.task_id, add: [...new Set(scopeUnion)].join(','), reason: 'pipeline 自动汇总切片 Scope' });
       if (!expanded.ok) return expanded;
     }
     await beginAttempt();
@@ -715,11 +710,14 @@ export async function runPipelineCore({
       task,
       maxConcurrent: plan.max_concurrent,
       channel: concurrencyCfg.channel,
-      gatewayUrl: concurrencyCfg.gateway_url,
       codexBin,
       codexHome,
       actionName: 'parallel',
     });
+    if (poolRes.ok === false) {
+      const stale = await markBlockedSafely();
+      return stale || { ...poolRes, stage: 'parallel' };
+    }
     if (poolRes.results.some((r) => r.exit_code !== 0)) {
       const quotaFailed = poolRes.results.filter((r) => r.exit_code === 75);
       if (quotaFailed.length > 0) {
@@ -752,7 +750,15 @@ export async function runPipelineCore({
       return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
     }
     const precheck = await runPreJudgeChecksAsync({ workspace: task.workspace, inspectSnapshot: inspectData, requireVerifyLog: false });
-    verifyRes = await runVerifyFn(task);
+    const skipVerifyForStaticPrecheck = !precheck.ok && tier !== 'L0' && autoFix &&
+      (inspectData.scope_violations || []).length <= 10 &&
+      (precheck.blocking_issues || []).some((issue) => [
+        'SYNTAX_ERROR', 'HARDCODED_SECRET', 'TEST_SKIP_GUARD',
+        'GOFMT_FAILED', 'GOFMT_UNFORMATTED', 'GO_VET_FAILED', 'TS_TYPECHECK_FAILED',
+      ].includes(issue.code));
+    verifyRes = skipVerifyForStaticPrecheck
+      ? { skipped: true, reason: 'precheck_failed', exit_code: 0, steps: [] }
+      : await runVerifyFn(task);
     const latest = resolveTaskCore({ task: task.task_id });
     if (!latest.ok || latest.task.execution_token !== task.execution_token) {
       return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
@@ -806,14 +812,13 @@ export async function runPipelineCore({
       ...inspectData.effective_scope.map((entry) => `- \`${entry}\``),
       '## 验证失败', JSON.stringify({ failures, issues: precheck.blocking_issues, message: verifyRes.message, violations: inspectData.scope_violations }),
     ].join('\n'));
-    const fixWorker = resolveWorkerFn({ label: `F${fixRounds}`, agent: 'auto-fixer', specFile: fixSpec, attempt: task.attempt });
+    const fixWorker = resolveWorkerFn({ label: `F${fixRounds}`, agent: 'fast-coder', specFile: fixSpec, attempt: task.attempt });
     const fixRes = await executeWorkerPool({
       workers: [fixWorker],
       workDir: task.workspace,
       task,
       maxConcurrent: 1,
       channel: concurrencyCfg.channel,
-      gatewayUrl: concurrencyCfg.gateway_url,
       codexBin,
       codexHome,
       actionName: 'parallel',
@@ -841,12 +846,20 @@ export async function runPipelineCore({
     return { ok: false, stage: 'verify_revision_drift', code: 'VERIFY_REVISION_MISMATCH', exit_code: 2 };
   }
   const judge = runJudgeFn ? await runJudgeFn(task) : null;
-  if (judge && !judge.ok) return { ok: false, stage: 'judge_failed', judge, code: judge.code, exit_code: judge.exit_code || 3 };
+  if (judge && !judge.ok) {
+    if (judge.code !== 'JUDGE_REVISION_DRIFT' && judge.code !== 'JUDGE_IN_PROGRESS') {
+      const targetPhase = judge.code === 'JUDGE_BUDGET_EXHAUSTED' || Number(task.attempt || 0) >= MAX_TASK_ATTEMPTS ? 'BLOCKED' : 'FIX_REQUIRED';
+      const route = judge.code === 'JUDGE_IMPL_FIX_LIMIT' ? 'IMPL_FIX' : undefined;
+      const stale = await transitionPhaseSafely(targetPhase, route ? { route } : {});
+      if (stale) return stale;
+    }
+    return { ok: false, stage: 'judge_failed', judge, code: judge.code, exit_code: judge.exit_code || 3 };
+  }
   const reviewed = inspectTaskCore({ task: task.task_id });
   if (!reviewed.ok || reviewed.task.execution_token !== task.execution_token || reviewed.workspace_revision !== inspectData.workspace_revision) {
     return { ok: false, stage: 'judge_revision_drift', code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
   }
-  const archiveRes = autoArchive ? archiveTaskCore({ task: task.task_id }) : null;
+  const archiveRes = autoArchive ? await archiveTaskCore({ task: task.task_id }) : null;
   if (archiveRes && !archiveRes.ok) return { ...archiveRes, stage: 'archive_failed', archive: archiveRes };
   return { ok: true, stage: 'done', ...plan, fix_rounds: fixRounds, verify: verifyRes, judge, ...(archiveRes ? { archive: archiveRes } : {}), exit_code: 0 };
 }

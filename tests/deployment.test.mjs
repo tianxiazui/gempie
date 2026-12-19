@@ -1,8 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { KIT_ROOT, makeTempDir, rmTempDir, runNode, writeFile } from './helpers/fixture.mjs';
+
+const magpieSyncStub = `
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const library = path.join(process.env.MAGPIE_DATA_DIR, 'library.json');
+  if (!fs.existsSync(library)) process.exit(0);
+  const dir = path.join(process.env.CODEX_HOME, 'agents');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const { name } of JSON.parse(fs.readFileSync(library, 'utf8')).subagents || []) {
+    if (name === process.env.TEST_SKIP_AGENT) continue;
+    const file = path.join(dir, name + '.toml');
+    if (!fs.existsSync(file)) fs.writeFileSync(file, 'name = "' + name + '"\\n');
+  }
+`;
 
 function installation(context) {
   const root = makeTempDir('gempie-install-');
@@ -13,7 +28,7 @@ function installation(context) {
     MAGPIE_DATA_DIR: file('data dir'), GEMPIE_HOME: file('control dir'), MAGPIE_BIN: process.execPath,
     GEMPIE_SKIP_RG: '1',
   };
-  writeFile(file('library'), 'process.exit(0)');
+  writeFile(file('library'), magpieSyncStub);
   writeFile(file('save'), 'process.exit(0)');
   const run = (mode, ...args) => runNode(path.join(KIT_ROOT, 'scripts', 'apply-config.mjs'), ['--mode', mode, ...args], { cwd: root, env });
   const success = (mode) => {
@@ -279,7 +294,7 @@ test('隔离部署在同步失败后允许重试，巡检依赖缺失时自检�
   const failed = deploy();
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /library sync/);
-  writeFile(sync, 'process.exit(0)');
+  writeFile(sync, magpieSyncStub);
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = deploy();
     assert.equal(result.status, 0, result.stderr);
@@ -338,6 +353,78 @@ test('部署阶段在无 rg 时告警降级仍成功完成配置部署与还原'
   success('restore');
 });
 
+test('首次部署同步失败后还原保留未启用的用户巡检文件', (context) => {
+  const { file, run, success } = installation(context);
+  writeFile(file('library'), 'process.exit(9)');
+  assert.match(run('deploy').stderr, /library sync/);
+  const sidecar = file('.gemini', 'config', 'sidecars', 'harness-daily-reform', 'sidecar.json');
+  writeFile(sidecar, 'personal');
+  writeFile(file('library'), magpieSyncStub);
+  success('restore');
+  assert.equal(fs.readFileSync(sidecar, 'utf8'), 'personal');
+  assert.equal(fs.existsSync(file('control dir', 'scripts', 'codex-worker.mjs')), false);
+  success('restore');
+  assert.equal(fs.readFileSync(sidecar, 'utf8'), 'personal');
+});
+
+test('已还原的巡检授权不会延续到下一次默认部署失败后的还原', (context) => {
+  const { file, run, success } = installation(context);
+  const optedIn = run('deploy', '--with-daily-sidecar');
+  assert.equal(optedIn.status, 0, optedIn.stderr);
+  success('restore');
+  const sidecar = file('.gemini', 'config', 'sidecars', 'harness-daily-reform', 'sidecar.json');
+  writeFile(sidecar, 'personal');
+  writeFile(file('library'), 'process.exit(9)');
+  assert.match(run('deploy').stderr, /library sync/);
+  writeFile(file('library'), magpieSyncStub);
+  success('restore');
+  assert.equal(fs.readFileSync(sidecar, 'utf8'), 'personal');
+});
+
+test('手动恢复部分原件后仍能还原其余受管文件', (context) => {
+  const { file, success } = installation(context);
+  const config = file('.codex', 'config.toml');
+  const original = 'model = "initial"\n';
+  writeFile(config, original);
+  success('deploy');
+  assert.notEqual(fs.readFileSync(config, 'utf8'), original);
+  writeFile(config, original);
+  success('restore');
+  assert.equal(fs.readFileSync(config, 'utf8'), original);
+  assert.equal(fs.existsSync(file('control dir', 'scripts', 'codex-worker.mjs')), false);
+});
+
+test('仅有 Markdown 时同步缺少 TOML 必须报错，重试可补齐模型', (context) => {
+  const { file, run, success, snapshot, env } = installation(context);
+  const markdown = file('.codex', 'agents', 'fast-coder.md');
+  const toml = file('.codex', 'agents', 'fast-coder.toml');
+  writeFile(markdown, 'personal');
+  env.TEST_SKIP_AGENT = 'fast-coder';
+  const failed = run('deploy');
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /fast-coder\.toml/);
+  assert.equal(fs.existsSync(snapshot('deployed.json')), false);
+  delete env.TEST_SKIP_AGENT;
+  success('deploy');
+  assert.match(fs.readFileSync(toml, 'utf8'), /^model = .+/m);
+  assert.equal(fs.readFileSync(markdown, 'utf8'), 'personal');
+});
+
+test('库配置没有待同步变更时仅剩 Markdown 仍会触发 TOML 同步', (context) => {
+  const { file, success } = installation(context);
+  success('deploy');
+  const toml = file('.codex', 'agents', 'fast-coder.toml');
+  const original = fs.readFileSync(toml, 'utf8');
+  fs.renameSync(toml, file('previous.toml'));
+  writeFile(file('.codex', 'agents', 'fast-coder.md'), 'personal');
+  const libraryPath = file('data dir', 'library.json');
+  const library = JSON.parse(fs.readFileSync(libraryPath, 'utf8'));
+  library.applied.codex.subagents = library.applied.codex.subagents.filter(agent => agent.name !== 'fast-coder');
+  writeFile(libraryPath, JSON.stringify(library));
+  success('deploy');
+  assert.equal(fs.readFileSync(toml, 'utf8'), original);
+});
+
 test('已还原状态下二次部署中途失败后再还原仍回滚受管文件并保留用户巡检配置', (context) => {
   const { file, run, success } = installation(context);
   success('deploy');
@@ -378,4 +465,172 @@ test('Claude 清理后删除的 settings.json 可正常恢复，损坏备份抛�
   const corrupted = run('restore');
   assert.notEqual(corrupted.status, 0);
   assert.match(corrupted.stderr, /备份校验失败/);
+});
+
+for (const version of ['v2', '无版本']) {
+  test(`${version} 旧快照升级前保留同名角色原件，重复部署后可恢复`, (context) => {
+    const { file, run, success, snapshot, env } = installation(context);
+    const manifestPath = snapshot('manifest.json');
+    if (version === 'v2') {
+      success('backup');
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      manifest.items = manifest.items.filter(item => !/\/(dev-worker|code-reviewer)\./.test(item.id));
+      writeFile(manifestPath, JSON.stringify(manifest));
+    } else {
+      writeFile(manifestPath, JSON.stringify({
+        home: env.HOME,
+        items: [{ id: 'codex-agents-dir', src: file('.codex', 'agents'), type: 'dir', existed: false, backupRel: null }],
+      }));
+    }
+    const originals = new Map([
+      [file('.codex', 'agents', 'dev-worker.toml'), "model = 'personal'\r\n"],
+      [file('.codex', 'agents', 'code-reviewer.md'), '个人评审说明'],
+      [file('data dir', 'library', 'subagents', 'dev-worker.md'), '个人开发说明'],
+    ]);
+    for (const [target, content] of originals) writeFile(target, content);
+    success('deploy');
+    success('deploy');
+    assert.ok(fs.existsSync(file('.codex', 'agents', 'code-reviewer.toml')));
+    const backup = snapshot('codex', 'agents', 'dev-worker.toml');
+    const original = originals.get(file('.codex', 'agents', 'dev-worker.toml'));
+    assert.equal(fs.readFileSync(backup, 'utf8'), original);
+    writeFile(backup, 'corrupt');
+    assert.match(run('restore').stderr, /备份校验失败/);
+    assert.ok(fs.existsSync(file('.codex', 'agents', 'code-reviewer.toml')));
+    writeFile(backup, original);
+    writeFile(file('library'), 'process.exit(0)');
+    success('restore');
+    for (const [target, content] of originals) assert.equal(fs.readFileSync(target, 'utf8'), content);
+    assert.equal(fs.existsSync(file('.codex', 'agents', 'code-reviewer.toml')), false);
+  });
+}
+
+function legacyDeployment(context) {
+  const installationState = installation(context);
+  const { file, success, snapshot } = installationState;
+  const retired = [
+    'system-architect', 'auto-fixer', 'backend-dev', 'frontend-dev',
+    'contract-checker', 'backend-code-reviewer', 'frontend-code-reviewer', 'frontend-visual-reviewer',
+  ];
+  success('deploy');
+
+  const libraryPath = file('data dir', 'library.json');
+  const lib = JSON.parse(fs.readFileSync(libraryPath, 'utf8'));
+  const manifestPath = snapshot('manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const deployedPath = snapshot('deployed.json');
+  const deployed = JSON.parse(fs.readFileSync(deployedPath, 'utf8'));
+  const digest = target => createHash('sha256').update(fs.readFileSync(target)).digest('hex');
+
+  for (const name of retired) {
+    writeFile(file('data dir', 'library', 'subagents', `${name}.md`), `old-${name}`);
+    writeFile(file('.codex', 'agents', `${name}.toml`), `model = "auto/gpt-6.3-astra"\n`);
+    writeFile(file('.codex', 'agents', `${name}.md`), `old-${name}`);
+    lib.subagents.push({ name, model: 'auto/gpt-6.3-astra', agents: ['codex'] });
+    lib.applied.codex.subagents.push({ name, path: file('.codex', 'agents', `${name}.toml`), hash: 'legacy' });
+    deployed[`magpie-library-dir/subagents/${name}.md`] = digest(file('data dir', 'library', 'subagents', `${name}.md`));
+    for (const ext of ['md', 'toml']) {
+      deployed[`codex-agents-dir/${name}.${ext}`] = digest(file('.codex', 'agents', `${name}.${ext}`));
+    }
+  }
+  for (const added of ['dev-worker', 'code-reviewer']) {
+    fs.renameSync(file('data dir', 'library', 'subagents', `${added}.md`), file(`${added}.md`));
+    fs.renameSync(file('.codex', 'agents', `${added}.toml`), file(`${added}.toml`));
+    lib.subagents = lib.subagents.filter(agent => agent.name !== added);
+    lib.applied.codex.subagents = lib.applied.codex.subagents.filter(agent => agent.name !== added);
+    manifest.items = manifest.items.filter((item) =>
+      item.id !== `magpie-library-dir/subagents/${added}.md` &&
+      item.id !== `codex-agents-dir/${added}.md` &&
+      item.id !== `codex-agents-dir/${added}.toml`
+    );
+    delete deployed[`magpie-library-dir/subagents/${added}.md`];
+    delete deployed[`codex-agents-dir/${added}.md`];
+    delete deployed[`codex-agents-dir/${added}.toml`];
+  }
+  writeFile(libraryPath, JSON.stringify(lib, null, 2));
+  deployed['magpie-library-json'] = digest(libraryPath);
+  writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+  writeFile(deployedPath, JSON.stringify(deployed, null, 2));
+  return { ...installationState, retired, libraryPath };
+}
+
+test('旧部署升级同步失败后保护后续修改，还原角色原件并清理新增文件', (context) => {
+  const { file, success, run, snapshot } = legacyDeployment(context);
+  const role = file('data dir', 'library', 'subagents', 'dev-worker.md');
+  const generated = file('.codex', 'agents', 'code-reviewer.toml');
+  const hooks = file('.gemini', 'config', 'hooks.json');
+  const originalHooks = fs.readFileSync(hooks, 'utf8');
+  writeFile(hooks, JSON.stringify({ ...JSON.parse(originalHooks), personal: true }));
+  writeFile(role, 'personal');
+  writeFile(file('library'), magpieSyncStub + '\nprocess.exit(9)');
+  assert.match(run('deploy').stderr, /library sync/);
+  assert.ok(fs.existsSync(generated));
+  const partial = fs.readFileSync(role, 'utf8');
+  assert.notEqual(partial, 'personal');
+  writeFile(file('library'), magpieSyncStub);
+  writeFile(role, 'after-failure');
+  assert.match(run('restore').stderr, /部署后发生变化[\s\S]*dev-worker\.md/);
+  assert.equal(fs.readFileSync(role, 'utf8'), 'after-failure');
+  writeFile(role, partial);
+  assert.match(run('restore').stderr, /部署后发生变化[\s\S]*hooks\.json/);
+  writeFile(hooks, originalHooks);
+  success('restore');
+  assert.equal(fs.readFileSync(role, 'utf8'), 'personal');
+  assert.equal(fs.existsSync(generated), false);
+  assert.equal(fs.existsSync(snapshot('deployed.json')), false);
+  success('restore');
+});
+
+test('新增角色原本不存在时，部分清单丢失仍须停止还原', (context) => {
+  const { file, success, run, snapshot } = installation(context);
+  success('deploy');
+  const manifestPath = snapshot('manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  manifest.items = manifest.items.filter(item => item.id !== 'codex-agents-dir/dev-worker.toml');
+  writeFile(manifestPath, JSON.stringify(manifest));
+  assert.match(run('restore').stderr, /快照条目不完整.*dev-worker\.toml/);
+  assert.ok(fs.existsSync(file('.codex', 'agents', 'dev-worker.toml')));
+});
+
+test('新增角色备份仍在但清单条目缺失时，部署和还原均拒绝覆盖原件', (context) => {
+  const { file, success, run, snapshot } = installation(context);
+  const target = file('.codex', 'agents', 'dev-worker.toml');
+  const original = "model = 'personal'\n";
+  writeFile(target, original);
+  success('deploy');
+  const current = fs.readFileSync(target, 'utf8');
+  const manifestPath = snapshot('manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  manifest.items = manifest.items.filter(item => !/\/(dev-worker|code-reviewer)\./.test(item.id));
+  writeFile(manifestPath, JSON.stringify(manifest));
+  for (const mode of ['restore', 'deploy']) {
+    const result = run(mode);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /快照条目不完整.*dev-worker\.toml/);
+    assert.equal(fs.readFileSync(target, 'utf8'), current);
+    assert.equal(fs.readFileSync(snapshot('codex', 'agents', 'dev-worker.toml'), 'utf8'), original);
+  }
+});
+
+test('从 10 角色旧快照升级部署时清理 8 个退役子代理，还原时无冲突并清除新增角色', (context) => {
+  const { file, success, retired, libraryPath } = legacyDeployment(context);
+
+  success('deploy');
+  for (const name of retired) {
+    assert.equal(fs.existsSync(file('data dir', 'library', 'subagents', `${name}.md`)), false, `应清理 ${name}.md`);
+    assert.equal(fs.existsSync(file('.codex', 'agents', `${name}.toml`)), false, `应清理 ${name}.toml`);
+    assert.equal(fs.existsSync(file('.codex', 'agents', `${name}.md`)), false, `应清理 ${name}.md`);
+  }
+  const afterLib = JSON.parse(fs.readFileSync(libraryPath, 'utf8'));
+  assert.deepEqual(afterLib.subagents.map((s) => s.name).sort(), ['code-reviewer', 'dev-worker', 'fast-coder', 'file-searcher']);
+  assert.deepEqual(afterLib.applied.codex.subagents.map((s) => s.name).sort(), ['code-reviewer', 'dev-worker', 'fast-coder', 'file-searcher']);
+  for (const name of ['file-searcher', 'fast-coder', 'dev-worker', 'code-reviewer']) {
+    assert.match(fs.readFileSync(file('.codex', 'agents', `${name}.toml`), 'utf8'), /model\s*=/);
+  }
+
+  success('restore');
+  for (const added of ['dev-worker', 'code-reviewer']) {
+    assert.equal(fs.existsSync(file('data dir', 'library', 'subagents', `${added}.md`)), false);
+    assert.equal(fs.existsSync(file('.codex', 'agents', `${added}.toml`)), false);
+  }
 });

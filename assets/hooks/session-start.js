@@ -76,13 +76,13 @@ function buildHandoffHint(plansDir, activeDir, workDir) {
     if (st) {
       const phase = st.phase || 'PLAN';
       if (phase === 'PLAN' || phase === 'FIX_REQUIRED' || phase === 'EXEC') {
-        return `[任务单就绪] 当前目录存在进行中任务单 ${matchedTaskId} (phase=${phase})，可使用 /harness-auto 续跑或用 handoff.mjs inspect 核查状态。`;
+        return `[任务单状态] 当前目录存在进行中任务单 ${matchedTaskId} (phase=${phase})。`;
       }
       if (phase === 'READY_FOR_ACCEPT') {
-        return `[任务单就绪] 当前目录任务单 ${matchedTaskId} 待验收 (phase=${phase})，可使用 /harness-auto 复核或运行 handoff.mjs inspect / archive 验收归档。`;
+        return `[任务单状态] 当前目录任务单 ${matchedTaskId} 待验收 (phase=${phase})。`;
       }
       if (phase === 'BLOCKED') {
-        return `[任务单阻塞] 当前目录任务单 ${matchedTaskId} 已触发熔断阻塞 (phase=BLOCKED)，请先核查原因或人工裁决。`;
+        return `[任务单阻塞] 当前目录任务单 ${matchedTaskId} 已触发熔断阻塞 (phase=BLOCKED)。`;
       }
     }
   }

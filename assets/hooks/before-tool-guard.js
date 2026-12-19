@@ -121,7 +121,9 @@ const SAFE_TEXT_COMMAND_RE =
 
 function isSafeTextSegment(segment) {
   if (!SAFE_TEXT_COMMAND_RE.test(segment)) return false;
-  return !/\$\(|`/.test(segment);
+  if (/\$\(|`|>>?|<\s*/.test(segment)) return false;
+  if (/\bgit\s+branch\b[^;\n|&]*(?:--?(?:delete|move)|-[dDmM])\b/i.test(segment)) return false;
+  return true;
 }
 
 function tokenizeShellSegment(segment) {
@@ -212,13 +214,45 @@ function hasLunaEffortViolation(segment) {
       NON_MAX_EFFORT_RE.test(settings['agents.default_subagent_reasoning_effort'] ?? ''));
 }
 
-function checkPayload(payload) {
+function currentSkill(payload) {
+  if (typeof payload.conversationId !== 'string' || !payload.conversationId.trim() ||
+      typeof payload.lastUserInput !== 'string') return '';
+  const input = payload.lastUserInput.trimStart().replace(/^<USER_REQUEST>\s*/, '').replace(/\s*<\/USER_REQUEST>\s*$/, '');
+  const command = input.match(/^(?:请用\s*)?\x60?\/(harness-auto|verify-gate|rubric-judge|postmortem|doc-garden)\x60?(?=\s|$|[：:，,])/);
+  if (command) return command[1];
+  const selected = input.match(/^(?:([\w-]+)\s*)?<SKILL>The user requested you read and use the "([\w-]+)" skill\. The path to the skill file is: [^<\r\n]+[\\/]skills[\\/]\2[\\/]SKILL\.md<\/SKILL>/);
+  return selected && (!selected[1] || selected[1] === selected[2]) ? selected[2] : '';
+}
+
+function requiresHarness(segment, skill) {
+  if (skill === 'harness-auto') return false;
+  const text = segment.replace(/[\x60'"]/g, '');
+  if (!/(?:^|[\s\\/(&])node(?:\.exe)?\s/i.test(text)) return false;
+  if (/^(?:\S*[\\/])?node(?:\.exe)?\s+(?:--check|-c)\s/i.test(text)) return false;
+  for (const match of text.matchAll(/(?:^|[\s\\/])(codex-worker|handoff|run-verify|audit-digest)\.mjs(?=\s|$|[)])/gi)) {
+    const script = match[1].toLowerCase();
+    const args = text.slice(match.index + match[0].length).trim();
+    const action = args.split(/\s/)[0];
+    if (script === 'codex-worker') {
+      if (['stats', 'probe', 'help'].includes(action) || (action === 'agents' && !args.includes('--fix'))) continue;
+      if (skill === 'rubric-judge' && ['judge', 'precheck'].includes(action)) continue;
+    }
+    if (script === 'handoff' && ['inspect', 'resolve', 'list', 'doctor', 'repomap', 'review-pack'].includes(action)) continue;
+    if (script === 'run-verify' && skill === 'verify-gate') continue;
+    if (script === 'audit-digest' && ['postmortem', 'doc-garden'].includes(skill)) continue;
+    return true;
+  }
+  return false;
+}
+
+function checkPayload(payload, antigravity = false) {
   const toolCall = payload.toolCall || {};
   const toolName = toolCall.name || payload.tool_name || '';
   const args = toolCall.args || payload.tool_input || {};
 
   const commandText =
     args.CommandLine ||
+    args.commandLine ||
     args.command ||
     args.cmd ||
     (typeof payload.command === 'string' ? payload.command : '');
@@ -227,6 +261,21 @@ function checkPayload(payload) {
     const segments = splitCommandSegments(commandText);
     for (const seg of segments) {
       if (isSafeTextSegment(seg)) continue;
+      if (SAFE_TEXT_COMMAND_RE.test(seg) && /(?:>>?|<\s*)/.test(seg)) {
+        return {
+          allowed: false,
+          reason: '[BeforeTool Guard 拦截] 只读文本命令禁止使用重定向符覆盖或截断文件。',
+        };
+      }
+      if (SAFE_TEXT_COMMAND_RE.test(seg) && /\bgit\s+branch\b[^;\n|&]*(?:--?(?:delete|move)|-[dDmM])\b/i.test(seg)) {
+        return {
+          allowed: false,
+          reason: '[BeforeTool Guard 拦截] git branch 仅允许只读查询，禁止删除或重命名分支。',
+        };
+      }
+      if (antigravity && requiresHarness(seg, currentSkill(payload))) {
+        return { allowed: false, reason: '当前会话的最近用户输入未显式授权此技能命令。历史任务和压缩摘要不提供授权，请停止派发。' };
+      }
 
       if (hasLunaEffortViolation(seg)) {
         return {
@@ -259,7 +308,8 @@ function checkPayload(payload) {
     if (/(?:^|[\\/])(?:tests?|__tests__)(?:[\\/]|$)|\.(?:test|spec)\.[jt]sx?$/i.test(targetPath)) {
       const { removed, added } = extractRemovedAndAddedText(toolName, args);
       const assertionRe = /\b(?:assert|expect|should)\b|\b(?:it|test|describe)\s*\(/i;
-      if (removed && added.trim() === '' && assertionRe.test(removed)) {
+      const weakAssertionRe = /\b(?:assert\.ok|expect)\s*\(\s*true\s*\)/i;
+      if (removed && assertionRe.test(removed) && (!assertionRe.test(added) || weakAssertionRe.test(added))) {
         return {
           allowed: false,
           reason: `[BeforeTool Guard 拦截] 检测到疑似直接删除测试断言 (${path.basename(targetPath)})。禁止删减断言凑绿灯，如需变更需求请先更新 Plan 并征求人工确认。`,
@@ -293,7 +343,7 @@ function main() {
     payload = { toolCall: { name: 'run_command', args: { CommandLine: cmdArg } } };
   }
 
-  const res = checkPayload(payload);
+  const res = checkPayload(payload, !isCli);
 
   if (isCli) {
     if (!res.allowed) {
