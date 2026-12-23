@@ -25,6 +25,12 @@ test('handoff: init -> status(EXEC) -> verify -> judge -> archive 全链路与 d
     assert.equal(init.status, 0, init.stderr);
     const initData = JSON.parse(init.stdout);
     const taskId = initData.task_id;
+    const doctor = runNode(HANDOFF, ['doctor', '--task', taskId, '--json'], { env });
+    assert.equal(doctor.status, 0, doctor.stderr);
+    const active = JSON.parse(doctor.stdout).active;
+    assert.equal(active.phases.PLAN, 1);
+    assert.equal(active.tasks[0].can_archive, false);
+    assert.equal(active.tasks[0].worker_active, false);
 
     const execRes = runNode(HANDOFF, ['status', '--task', taskId, '--phase', 'EXEC'], { env });
     assert.equal(execRes.status, 0, execRes.stderr);
@@ -46,6 +52,7 @@ test('handoff: init -> status(EXEC) -> verify -> judge -> archive 全链路与 d
     const rev = inspectData.workspace_revision;
 
     writeFile(execData.judge_report_path, [
+      `Attempt-ID: ${execData.execution_token}`,
       `Workspace-SHA256: ${rev}`,
       '独立裁判结论: PASS',
       '- 需求贴合与 Scope 纯净度: 5/5',
@@ -73,7 +80,7 @@ test('handoff: init -> status(EXEC) -> verify -> judge -> archive 全链路与 d
   }
 });
 
-test('handoff: Zero-Git 快照自动忽略 .gocache 与 .gomodcache', () => {
+test('handoff: Zero-Git 快照自动忽略工具链和缓存目录', () => {
   const root = makeTempDir('mhk-snapshot-');
   const home = path.join(root, 'harness');
   const ws = path.join(root, 'ws');
@@ -81,6 +88,7 @@ test('handoff: Zero-Git 快照自动忽略 .gocache 与 .gomodcache', () => {
     writeFile(path.join(ws, 'keep.js'), 'export default 1;\n');
     writeFile(path.join(ws, '.gocache', 'ignored.txt'), 'gocache-only-content');
     writeFile(path.join(ws, '.gomodcache', 'ignored.txt'), 'gomodcache-only-content');
+    writeFile(path.join(ws, '.tools', 'go', 'bin', 'go.exe'), 'toolchain-only-content');
 
     const result = runNode(HANDOFF, ['init', '--dir', ws, '--title', 'snapshot'], {
       env: { GEMPIE_HOME: home },
@@ -89,7 +97,7 @@ test('handoff: Zero-Git 快照自动忽略 .gocache 与 .gomodcache', () => {
     const data = JSON.parse(result.stdout);
     const snapshot = fs.readFileSync(data.baseline_path, 'utf8');
     assert.match(snapshot, /keep\.js/);
-    assert.doesNotMatch(snapshot, /\.gocache|\.gomodcache|gocache-only-content|gomodcache-only-content/);
+    assert.doesNotMatch(snapshot, /\.gocache|\.gomodcache|\.tools|gocache-only-content|gomodcache-only-content|toolchain-only-content/);
   } finally {
     rmTempDir(root);
   }
@@ -322,6 +330,7 @@ function prepareArchive(taskId, env) {
   assert.equal(verify.status, 0, `${verify.stdout}\n${verify.stderr}`);
   const inspected = JSON.parse(runNode(HANDOFF, ['inspect', '--task', taskId], { env }).stdout);
   writeFile(execData.judge_report_path, [
+    `Attempt-ID: ${execData.execution_token}`,
     `Workspace-SHA256: ${inspected.workspace_revision}`,
     '独立裁判结论: PASS',
     '- 需求贴合与 Scope 纯净度: 5/5',
@@ -423,6 +432,24 @@ test('handoff: Windows 归档部分清理失败后可用原任务编号重试', 
   } finally {
     rmTempDir(root);
   }
+});
+
+test('handoff: --help、help 子命令与 MISSING_DIR 提示清晰完整', () => {
+  for (const arg of ['--help', 'help']) {
+    const res = runNode(HANDOFF, [arg]);
+    assert.equal(res.status, 0, res.stderr);
+    const data = JSON.parse(res.stdout);
+    assert.equal(data.ok, true);
+    assert.equal(data.action, 'help');
+    assert.match(data.commands.init, /--dir/);
+    assert.ok(data.commands['review-pack']);
+  }
+  const missing = runNode(HANDOFF, ['init', '--workspace', '.']);
+  assert.notEqual(missing.status, 0);
+  const err = JSON.parse(missing.stdout);
+  assert.equal(err.code, 'MISSING_DIR');
+  assert.match(err.message, /--dir/);
+  assert.match(err.message, /--workspace/);
 });
 
 function createHandoffWorkspace(t) {

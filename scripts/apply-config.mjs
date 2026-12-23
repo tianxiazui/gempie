@@ -31,7 +31,7 @@ const CONTROL_ROOT = path.resolve(process.env.GEMPIE_HOME?.trim() || path.join(H
 const LEGACY_DAILY_REFORM_SIDECAR = path.join('sidecars', 'harness-daily-reform', 'sidecar.json');
 const LEGACY_DAILY_REFORM_SIDECAR_ID = 'gemini-sidecar-daily-reform';
 const SNAPSHOT_COPY_OPTIONS = { recursive: true, force: true, verbatimSymlinks: true };
-const CONTROL_SCRIPTS = ['harness-lib.mjs', 'handoff.mjs', 'worker-runtime.mjs', 'dag-scheduler.mjs', 'codex-worker.mjs', 'pre-judge-check.mjs', 'audit-digest.mjs', 'run-verify.mjs'];
+const CONTROL_SCRIPTS = ['harness-lib.mjs', 'handoff.mjs', 'worker-runtime.mjs', 'dag-scheduler.mjs', 'codex-worker.mjs', 'harness-report.mjs', 'pre-judge-check.mjs', 'audit-digest.mjs', 'run-verify.mjs'];
 const RETIRED_SCRIPTS = ['hygiene-pack.mjs', 'run-verify.ps1', 'verify.mjs'];
 const RETIRED_SUBAGENTS = [
   'system-architect', 'auto-fixer', 'backend-dev', 'frontend-dev',
@@ -43,7 +43,7 @@ const OPTIONAL_NEW_SUBAGENT_IDS = new Set(OPTIONAL_NEW_SUBAGENTS.flatMap((name) 
   `codex-agents-dir/${name}.md`,
   `codex-agents-dir/${name}.toml`,
 ]));
-const CONTROL_HOOKS = ['session-start.js', 'before-tool-guard.js'];
+const CONTROL_HOOKS = ['session-start.js', 'before-tool-guard.js', 'codex-report-inbox.js'];
 const MAGPIE_OPTIONS = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, windowsHide: true };
 const SKILL_NAMES = ['harness-auto', 'postmortem', 'doc-garden'];
 const RETIRED_SKILLS = ['verify-gate', 'rubric-judge'];
@@ -676,6 +676,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   hookMap.delete('harness-after-tool');
   hookMap.set('harness-session-start', { name: 'harness-session-start', description: '开局自检分支、脏工作区与本地活动 Plan', event: 'session-start', command: `${buildHookCommand('session-start.js')} --cli`, timeout: 10, agents: ['codex'] });
   hookMap.set('harness-before-tool', { name: 'harness-before-tool', description: '高危命令与删减测试断言硬拦截', event: 'before-tool', matcher: 'Bash|run_command|Write|Edit|MultiEdit|write_file|edit_file', command: `${buildHookCommand('before-tool-guard.js')} --cli`, timeout: 10, agents: ['codex'] });
+  hookMap.set('harness-codex-report', { name: 'harness-codex-report', description: '将 Codex 技能进展分发到 Gemini 会话上下文', event: 'after-tool', command: buildHookCommand('codex-report-inbox.js'), timeout: 5, agents: ['agy', 'antigravity'] });
   libJson.hooks = Array.from(hookMap.values());
   const envMap = new Map((Array.isArray(libJson.env) ? libJson.env : []).map((e) => [e.name, e]));
   for (const [k, v] of [['CI', 'true'], ['NO_COLOR', '1'], ['PAGER', 'cat']]) envMap.set(k, { name: k, value: v, agents: ['codex'] });
@@ -689,7 +690,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   });
   libJson.env = Array.from(envMap.values());
 
-  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...ALL_SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
+  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...ALL_SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-codex-report', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
   if (libJson.applied?.claude && typeof libJson.applied.claude === 'object') {
     for (const [secKey, sec] of Object.entries(libJson.applied.claude)) {
       if (Array.isArray(sec)) {
@@ -776,6 +777,7 @@ async function deployGeminiHooks(hooksJsonPath) {
     ...existing,
     'harness-session-start': { enabled: true, SessionStart: [{ type: 'command', command: buildHookCommand('session-start.js'), timeout: 10 }] },
     'harness-before-tool': { enabled: true, PreToolUse: [{ matcher: 'run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content', hooks: [{ type: 'command', command: buildHookCommand('before-tool-guard.js'), timeout: 10 }] }] },
+    'harness-codex-report': { enabled: true, PostToolUse: [{ matcher: 'run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content', hooks: [{ type: 'command', command: buildHookCommand('codex-report-inbox.js'), timeout: 5 }] }] },
   }, null, 2));
 }
 

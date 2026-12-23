@@ -5,7 +5,7 @@ import { spawn, execFile } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { buildWinCmdSpawn, runWithConcurrency } from './harness-lib.mjs';
-import { findPathExecutable } from './worker-runtime.mjs';
+import { findPathExecutable, probeToolchain } from './worker-runtime.mjs';
 
 const JS_FILE = /\.(?:js|mjs|cjs)$/i;
 const ARTIFACT = /(?:\.(?:exe|dll|so|dylib|pdb|tmp)$|(?:^|\/)(?:dist|build|\.next)\/)/i;
@@ -288,7 +288,7 @@ function findNearestFileUpward(startFileOrDir, stopRoot, targetFileName) {
   return null;
 }
 
-async function collectGoStaticIssuesAsync(workspace, files, outsideKeys) {
+async function collectGoStaticIssuesAsync(workspace, files, outsideKeys, toolchain) {
   const blocking = [];
   const root = path.resolve(workspace);
   const goFiles = [];
@@ -301,7 +301,7 @@ async function collectGoStaticIssuesAsync(workspace, files, outsideKeys) {
   }
   if (!goFiles.length) return blocking;
 
-  const gofmtBin = findPathExecutable('gofmt');
+  const { gofmt: gofmtBin, go: goBin } = (toolchain ?? probeToolchain({ workDir: root })).tools;
   if (gofmtBin) {
     const res = await execFileAsync(gofmtBin, ['-l', '--', ...goFiles.map((g) => g.file)], { cwd: root, encoding: 'utf8', windowsHide: true });
     if (res.error) {
@@ -314,7 +314,6 @@ async function collectGoStaticIssuesAsync(workspace, files, outsideKeys) {
     }
   }
 
-  const goBin = findPathExecutable('go');
   if (goBin) {
     const byModRoot = new Map();
     for (const { absPath } of goFiles) {
@@ -370,7 +369,7 @@ async function collectTsStaticIssuesAsync(workspace, files, outsideKeys) {
   return blocking;
 }
 
-export async function runPreJudgeChecksAsync({ workspace, inspectSnapshot, requireVerifyLog = true } = {}) {
+export async function runPreJudgeChecksAsync({ workspace, inspectSnapshot, toolchain, requireVerifyLog = true } = {}) {
   const started = performance.now();
   const blocking = [];
   const advisory = [];
@@ -423,7 +422,7 @@ export async function runPreJudgeChecksAsync({ workspace, inspectSnapshot, requi
       inspectSnapshot.changes_since_baseline?.modified, inspectSnapshot.changes_since_baseline?.added
     );
     const [goBlocking, tsBlocking] = await Promise.all([
-      collectGoStaticIssuesAsync(workspace, allScopeFiles, outsideKeys),
+      collectGoStaticIssuesAsync(workspace, allScopeFiles, outsideKeys, toolchain),
       collectTsStaticIssuesAsync(workspace, allScopeFiles, outsideKeys),
     ]);
     blocking.push(...goBlocking, ...tsBlocking);

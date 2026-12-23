@@ -58,11 +58,13 @@ for (const rel of [
   'scripts/worker-runtime.mjs',
   'scripts/dag-scheduler.mjs',
   'scripts/codex-worker.mjs',
+  'scripts/harness-report.mjs',
   'scripts/pre-judge-check.mjs',
   'scripts/audit-digest.mjs',
   'scripts/run-verify.mjs',
   'hooks/session-start.js',
   'hooks/before-tool-guard.js',
+  'hooks/codex-report-inbox.js',
 ]) {
   check(`操控目录 ${rel} 就位`, isExistingFile(path.join(CONTROL_ROOT, rel)));
 }
@@ -95,12 +97,16 @@ const hooksJsonPath = path.join(HOME, '.gemini', 'config', 'hooks.json');
 const hooks = readJsonSafe(hooksJsonPath, null);
 const session = hooks?.['harness-session-start'];
 const guard = hooks?.['harness-before-tool'];
+const reportHook = hooks?.['harness-codex-report'];
 const hookCommand = (file) => `node "${path.join(CONTROL_ROOT, 'hooks', file)}"`;
 check('反重力 hooks.json 会话启动命令指向操控目录', session?.enabled === true &&
   session.SessionStart?.some((entry) => entry?.type === 'command' && entry.command === hookCommand('session-start.js')));
 check('反重力 hooks.json 工具拦截命令指向操控目录', guard?.enabled === true &&
   guard.PreToolUse?.some((group) => group?.hooks?.some((entry) =>
     entry?.type === 'command' && entry.command === hookCommand('before-tool-guard.js'))));
+check('反重力 hooks.json Codex 回报 Hook 指向操控目录', reportHook?.enabled === true &&
+  reportHook.PostToolUse?.some((group) => group?.hooks?.some((entry) =>
+    entry?.type === 'command' && entry.command === hookCommand('codex-report-inbox.js'))));
 
 for (const sk of ['harness-auto', 'postmortem', 'doc-garden']) {
   check(`Skill [${sk}] 在双端就位`, isExistingFile(path.join(HOME, '.gemini', 'config', 'skills', sk, 'SKILL.md')) && isExistingFile(path.join(HOME, '.codex', 'skills', sk, 'SKILL.md')));

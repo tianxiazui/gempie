@@ -21,7 +21,7 @@ export function judgeBudgetId(task) {
 
 export async function reserveJudgeCalls(task, count) {
   const file = path.join(getHarnessPaths().RUNTIME_DIR, 'judge-budgets', judgeBudgetId(task) + '.json');
-  return withKernelLock(file, () => {
+  return withKernelLock(file, async () => {
     let used;
     try {
       used = JSON.parse(readUtf8(file))?.used;
@@ -39,12 +39,27 @@ export async function reserveJudgeCalls(task, count) {
     const temporary = file + '.' + randomUUID() + '.tmp';
     try {
       writeJson(temporary, { used: used + count });
-      fs.renameSync(temporary, file);
+      await replaceFileWithRetry(temporary, file);
     } finally {
       fs.rmSync(temporary, { force: true });
     }
     return { ok: true, used: used + count, limit: MAX_JUDGE_CALLS };
   });
+}
+
+async function replaceFileWithRetry(source, target, { attempts = 8, delayMs = 25 } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      fs.renameSync(source, target);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!['EPERM', 'EBUSY', 'ENOTEMPTY'].includes(error.code) || attempt === attempts - 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
+    }
+  }
+  throw lastError;
 }
 export const CLAUDE_MODEL_RE = /(?:claude-(?:opus|sonnet|haiku)|remote-magpie\/claude\/)/i;
 export const LUNA_MODEL_RE = /(?:^|\/)(?:gpt-6-luna|6luna|luna)(?:$|[/:_-])/i;
@@ -137,6 +152,10 @@ export function resolveKernelLockEndpoint(lockKey, platform = process.platform) 
   const error = new Error(`当前平台 (${platform}) 不支持无文件端点内核锁`);
   error.code = 'UNSUPPORTED_LOCK_PLATFORM';
   throw error;
+}
+
+export function workerPipePrefix(logsDir, taskId) {
+  return resolveKernelLockEndpoint(path.join(logsDir, taskId + '.workers')) + '-';
 }
 
 export async function acquireKernelLock(lockKey) {
@@ -704,9 +723,15 @@ export function summarizeJudgeVerdicts(rawTexts) {
 }
 
 export function splitJudgeReviewerSections(text) {
-  const body = String(text || '')
-    .replace(/^Workspace-SHA256:\s*[a-f0-9]+\r?\n?/i, '')
-    .trim();
+  const headerLines = new Set(['attempt-id', 'workspace-sha256']);
+  const lines = String(text || '').split(/\r?\n/);
+  let headerEnd = 0;
+  while (headerEnd < lines.length) {
+    const match = lines[headerEnd].match(/^\s*([^:]+):\s*/);
+    if (!match || !headerLines.has(match[1].trim().toLowerCase())) break;
+    headerEnd++;
+  }
+  const body = lines.slice(headerEnd).join('\n').trim();
   if (!body) return { hasTags: false, valid: false, allNodesPass: false, decision: null, sections: [] };
   if (!/\[裁判角色:/.test(body)) {
     const summary = summarizeJudgeVerdicts([body]);
@@ -861,7 +886,7 @@ const IGNORED_DIRS = new Set([
   '.gocache', '.gomodcache',
   '.git', 'node_modules', 'dist', 'build', 'out', '.next', '.nuxt', 'target',
   '__pycache__', '.venv', 'venv', '.turbo', 'coverage', '.cache', '.idea',
-  '.vscode', '.runtime', 'test-results', '.dsh-runtime', '.playwright', '.pytest_cache',
+  '.vscode', '.runtime', 'test-results', '.dsh-runtime', '.playwright', '.pytest_cache', '.tools',
 ]);
 const MAX_SNAPSHOT_FILES = 15000;
 const MAX_HASH_BYTES = 2 * 1024 * 1024;
@@ -1013,7 +1038,11 @@ export function workspaceRevision(snapshot, scope) {
 }
 
 export function readEvidenceRevision(text) {
-  return /^Workspace-SHA256: ([a-f0-9]{64})(?:\r?\n|$)/.exec(text)?.[1];
+  return /^Workspace-SHA256: ([a-f0-9]{64})(?:\r?\n|$)/m.exec(String(text ?? ''))?.[1];
+}
+
+export function readEvidenceAttempt(text) {
+  return /^Attempt-ID: ([^\r\n]+)(?:\r?\n|$)/m.exec(String(text ?? ''))?.[1]?.trim() || '';
 }
 
 export function diffSnapshot(baseSnap, currSnap) {
@@ -1179,7 +1208,14 @@ function inspectEvidence(filePath, attemptStartedAt, judge = false) {
   const decoded = judge ? { ok: true, text: buf.toString('utf8') } : decodeVerifyLogBuffer(buf);
   const text = decoded.ok ? decoded.text : buf.toString('utf8');
   const tail = judge ? text.slice(-INSPECT_MAX_TAIL_CHARS) : formatVerifyLogDigest(text);
-  const meta = { exists: true, size: Buffer.byteLength(text), tail, sha256: sha256Bytes(buf), revision: readEvidenceRevision(text) };
+  const meta = {
+    exists: true,
+    size: Buffer.byteLength(text),
+    tail,
+    sha256: sha256Bytes(buf),
+    revision: readEvidenceRevision(text),
+    attempt_id: readEvidenceAttempt(text),
+  };
   if (!judge) meta.digest = tail;
   if (judge) {
     const parsed = parseJudgeEvidenceText(text);
@@ -1204,6 +1240,24 @@ function inspectEvidence(filePath, attemptStartedAt, judge = false) {
   const exitCodes = steps.flatMap((s) => s.codes);
   const failed = exitCodes.filter((c) => c !== 0);
   return { exists: true, valid: steps.some((s) => !s.skipped) && steps.every((s) => s.valid) && failed.length === 0 && freshness.fresh, size: meta.size, exit_codes: exitCodes, failed_exit_codes: failed, last_exit_code: exitCodes.at(-1) ?? null, freshness, _meta: meta };
+}
+
+function classifyVerification(verify, revision, expectedAttemptId = '') {
+  if (!verify.exists) return { status: 'missing', reason: '未找到当前轮次验证日志' };
+  if (!verify.freshness.fresh) return { status: 'stale', reason: '验证日志已过期' };
+  if (verify._meta.revision && verify._meta.revision !== revision) {
+    return { status: 'stale', reason: '验证日志对应的工作区版本已变化' };
+  }
+  if (expectedAttemptId && verify._meta.attempt_id !== expectedAttemptId) {
+    return { status: 'stale', reason: '验证日志不属于当前执行轮次' };
+  }
+  if (verify.failed_exit_codes.length) {
+    return { status: 'failed', reason: '验证失败退出码 ' + verify.failed_exit_codes.join(', ') };
+  }
+  if (!verify.valid || !revision || !verify._meta.revision) {
+    return { status: 'invalid', reason: '验证日志缺少有效步骤或工作区版本' };
+  }
+  return { status: 'valid', reason: '' };
 }
 
 export function collectAcceptanceGate(task, { includeGit = true, runtimeDir } = {}) {
@@ -1236,8 +1290,21 @@ export function collectAcceptanceGate(task, { includeGit = true, runtimeDir } = 
     return true;
   });
   const inspection = { planContent, effectiveScope, ignorePaths: ignored, baseline, changes, scopeViolations, gitSummary: includeGit ? readGitSummary(task.workspace) : null };
-  const verify = inspectEvidence(task.verify_log_path, task.attempt_started_at);
+  const expectedAttemptId = task.execution_token || '';
+  const verify = inspectEvidence(task.verify_log_path, task.attempt_started_at, false);
   const judge = inspectEvidence(task.judge_report_path, task.attempt_started_at, true);
+  const classification = classifyVerification(verify, revision, expectedAttemptId);
+  Object.assign(verify, classification, {
+    valid: classification.status === 'valid',
+    log_path: task.verify_log_path,
+    workspace_revision: verify._meta.revision || '',
+    attempt_id: verify._meta.attempt_id || '',
+  });
+  if (expectedAttemptId && judge.exists && judge._meta.attempt_id !== expectedAttemptId) {
+    judge.valid = false;
+    judge.stale = true;
+    judge.reason = '裁判报告不属于当前执行轮次';
+  }
   const blockers = [];
   if (!['EXEC', 'READY_FOR_ACCEPT'].includes(task.phase)) blockers.push(`PHASE_NOT_READY:${task.phase || 'UNKNOWN'}`);
   if (!effectiveScope.length) blockers.push('SCOPE_EMPTY');

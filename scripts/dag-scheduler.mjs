@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import net from 'node:net';
+import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   MAX_TASK_ATTEMPTS,
   reserveJudgeCalls,
+  workerPipePrefix,
   matchesScopeEntry,
   resolveTaskCore,
   ensureDir,
@@ -28,10 +31,13 @@ import {
   ensureSlimCodexConfig,
   parseJudgeEvidence,
   recordWorkerTelemetry,
+  resolveWorkerStallTimeoutSec,
+  safeResolveInWorkspace,
   runAppServerWorker,
   runCodexStreaming,
   selectExecutionChannel,
 } from './worker-runtime.mjs';
+import { emitHarnessReport } from './harness-report.mjs';
 
 const { LOGS_DIR } = getHarnessPaths();
 
@@ -437,6 +443,55 @@ export async function runDagNodes({
 // 5. 统一执行与流水线编排入口
 // ============================================================================
 
+export async function captureScopeDigestSnapshot(workDir, scopeEntries = []) {
+  const entries = new Map();
+  let complete = true;
+  if (!workDir || !Array.isArray(scopeEntries) || scopeEntries.length === 0) {
+    return { entries, complete: false };
+  }
+  for (const raw of scopeEntries) {
+    const token = String(raw || '').trim();
+    if (!token || /[*?[\]]/.test(token) || /[\\/]$/.test(token)) {
+      complete = false;
+      continue;
+    }
+    try {
+      const { abs, rel } = safeResolveInWorkspace(workDir, token);
+      if (entries.has(rel)) continue;
+      const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+      if (!stat) {
+        entries.set(rel, 'missing');
+        continue;
+      }
+      if (!stat.isFile()) {
+        complete = false;
+        continue;
+      }
+      const hash = createHash('sha256');
+      for await (const chunk of fs.createReadStream(abs)) hash.update(chunk);
+      const end = await fs.promises.lstat(abs);
+      if (stat.ino !== end.ino || stat.size !== end.size || stat.ctimeMs !== end.ctimeMs || stat.mtimeMs !== end.mtimeMs) {
+        complete = false;
+        continue;
+      }
+      entries.set(rel, 'file:' + hash.digest('hex'));
+    } catch {
+      complete = false;
+    }
+  }
+  return { entries, complete };
+}
+
+export function hasScopeSnapshotChanged(beforeSnap, afterSnap) {
+  if (!beforeSnap || !afterSnap) return null;
+  const keys = new Set([...beforeSnap.entries.keys(), ...afterSnap.entries.keys()]);
+  for (const key of keys) {
+    if (!beforeSnap.entries.has(key) || !afterSnap.entries.has(key)) continue;
+    if (beforeSnap.entries.get(key) !== afterSnap.entries.get(key)) return true;
+  }
+  return beforeSnap.complete && afterSnap.complete ? false : null;
+}
+
 export async function executeWorkerPool({
   workers,
   workDir,
@@ -446,7 +501,8 @@ export async function executeWorkerPool({
   codexBin = '',
   codexHome = '',
   timeoutSec = undefined,
-  stallTimeoutSec = 120,
+  stallTimeoutSec = undefined,
+  turbo = false,
   ttftTimeoutSec = 60,
   quotaRetryDelayMs = 1500,
   quiet = false,
@@ -496,7 +552,7 @@ export async function executeWorkerPool({
     }
   }
 
-  const dagOut = await runDagNodes({
+  const runPool = () => runDagNodes({
     nodes,
     maxConcurrent,
     failFast: false,
@@ -504,6 +560,15 @@ export async function executeWorkerPool({
       const w = node.worker;
       const chosenChannel = nodeChannels.get(node.id);
       const effectiveTimeoutSec = timeoutSec !== undefined ? timeoutSec : (Number.isFinite(w.timeout_sec) ? w.timeout_sec : 600);
+      const effectiveStallTimeoutSec = resolveWorkerStallTimeoutSec({
+        explicitStallTimeoutSec: stallTimeoutSec,
+        agentName: w.agent_preset?.name || '',
+        turbo,
+      });
+      const isWritableNode = w.logical_sandbox !== 'read-only';
+      const beforeScopeSnap = isWritableNode && w.scope_entries?.length > 0
+        ? await captureScopeDigestSnapshot(workDir, w.scope_entries)
+        : null;
       const runCliWithChannel = async (useAppServer) => {
         const prefetch = w.defer_prefetch ? buildScopePrefetchContext(workDir, w.scope_entries, { specText: w.spec_text || '' }) : '';
         const input = prefetch ? `${w.prompt_input}\n\n${prefetch}` : w.prompt_input;
@@ -530,7 +595,7 @@ export async function executeWorkerPool({
               runLogFile: w.attempt_run_log_file,
               quiet,
               timeoutSec: effectiveTimeoutSec,
-              stallTimeoutSec,
+              stallTimeoutSec: effectiveStallTimeoutSec,
               ttftTimeoutSec,
               codexVersion: codexBin?.version || '',
               onRateLimit,
@@ -560,11 +625,25 @@ export async function executeWorkerPool({
           sandbox: w.sandbox,
           channel: 'exec',
           timeoutSec: effectiveTimeoutSec,
-          stallTimeoutSec,
+          stallTimeoutSec: effectiveStallTimeoutSec,
           ttftTimeoutSec,
           codexHome,
           onRateLimit,
         });
+      };
+
+      const mergeFileChange = async (result) => {
+        if (result.has_file_change) {
+          return { hasFileChange: true, status: 'changed', source: 'event' };
+        }
+        if (!beforeScopeSnap) {
+          return { hasFileChange: false, status: isWritableNode ? 'unknown' : 'unchanged', source: isWritableNode ? 'no-scope' : 'read-only' };
+        }
+        const afterScopeSnap = await captureScopeDigestSnapshot(workDir, w.scope_entries);
+        const changed = hasScopeSnapshotChanged(beforeScopeSnap, afterScopeSnap);
+        if (changed === true) return { hasFileChange: true, status: 'changed', source: 'scope-snapshot' };
+        if (changed === false) return { hasFileChange: false, status: 'unchanged', source: 'verified-none' };
+        return { hasFileChange: false, status: 'unknown', source: 'unknown' };
       };
 
       const retryQuota = async (result, retry) => {
@@ -583,24 +662,76 @@ export async function executeWorkerPool({
       };
 
       const runCli = () => runCliWithChannel(chosenChannel === 'app-server');
-      const res = await retryQuota(await runCli(), runCli);
+      let res = await retryQuota(await runCli(), runCli);
+      let fileChangeInfo = await mergeFileChange(res);
+      const identity = {
+        task_id: task?.task_id || '', dir: workDir, action: actionName, worker_id: w.label,
+        subagent: w.agent_preset?.name || 'default', model: w.effective_model,
+      };
+      let initialStall;
+      const requestedChannel = w.channel || channel;
+      if (
+        res.exit_code === 126 &&
+        res.channel === 'app-server' &&
+        requestedChannel === 'auto' &&
+        actionName !== 'judge' && node.agent !== 'code-reviewer' &&
+        !res.diagnostics?.tool_active &&
+        fileChangeInfo.status === 'unchanged'
+      ) {
+        initialStall = {
+          ...res.diagnostics, last_event_method: res.last_event_method, last_item_type: res.last_item_type,
+          silence_ms: res.silence_ms, first_token_seen: res.first_token_seen, stall_timeout_sec: res.stall_timeout_sec,
+          duration_ms: res.duration_ms, rate_duration_ms: res.telemetry.rate_duration_ms,
+          usage: res.telemetry.usage, requests: res.telemetry.requests,
+        };
+        recordWorkerTelemetry({
+          ...identity, ...initialStall, channel: 'app-server', exit_code: 126,
+          effort: res.effort || w.effective_effort, has_file_change: false,
+          file_change_status: fileChangeInfo.status, file_change_source: fileChangeInfo.source,
+          fallback_attempted: true, fallback_channel: 'exec',
+        });
+        res = await retryQuota(await runCliWithChannel(false), () => runCliWithChannel(false));
+        fileChangeInfo = await mergeFileChange(res);
+      }
 
+      const stallFields = (res.exit_code === 126 || res.exit_code === 124 || res.stalled || res.timed_out)
+        ? {
+            last_event_method: res.last_event_method || '',
+            last_item_type: res.last_item_type || '',
+            silence_ms: Number.isFinite(res.silence_ms) ? res.silence_ms : null,
+            first_token_seen: typeof res.first_token_seen === 'boolean' ? res.first_token_seen : null,
+            stall_timeout_sec: Number.isFinite(res.stall_timeout_sec) ? res.stall_timeout_sec : effectiveStallTimeoutSec,
+          }
+        : {};
+      const lifecycleFields = {
+        last_event_method: res.last_event_method || '',
+        last_item_type: res.last_item_type || '',
+        silence_ms: Number.isFinite(res.silence_ms) ? res.silence_ms : null,
+        first_token_seen: typeof res.first_token_seen === 'boolean' ? res.first_token_seen : null,
+        completion_event_seen: typeof res.completion_event_seen === 'boolean' ? res.completion_event_seen : null,
+        completion_grace_sec: Number.isFinite(res.completion_grace_sec) ? res.completion_grace_sec : null,
+      };
+      const diagnostics = {
+        ...res.diagnostics,
+        fallback_attempted: Boolean(initialStall),
+        fallback_channel: initialStall ? 'exec' : '',
+      };
       const judgeFields = actionName === 'judge' ? {
         judge_passed: res.exit_code === 0 && isExistingFile(w.attempt_summary_file) &&
           parseJudgeEvidence(readUtf8(w.attempt_summary_file)).passed,
       } : {};
       recordWorkerTelemetry({
         ...judgeFields,
-        task_id: task?.task_id || '',
-        dir: workDir,
-        action: actionName,
-        worker_id: w.label,
-        subagent: w.agent_preset?.name || 'default',
-        model: w.effective_model,
+        ...lifecycleFields,
+        ...stallFields,
+        ...diagnostics,
+        ...identity,
         effort: res.effort || w.effective_effort,
         channel: res.channel || chosenChannel,
         exit_code: res.exit_code,
-        has_file_change: Boolean(res.has_file_change),
+        has_file_change: fileChangeInfo.hasFileChange,
+        file_change_status: fileChangeInfo.status,
+        file_change_source: fileChangeInfo.source,
         duration_ms: res.duration_ms,
         requests: res.telemetry?.requests || 0,
         usage: res.telemetry?.usage || {},
@@ -612,6 +743,9 @@ export async function executeWorkerPool({
 
       return {
         ...judgeFields,
+        ...lifecycleFields,
+        ...stallFields,
+        ...diagnostics,
         label: w.label,
         subagent: w.agent_preset?.name || 'default',
         spec_file: w.spec_file,
@@ -619,18 +753,38 @@ export async function executeWorkerPool({
         model: w.effective_model,
         effort: res.effort || w.effective_effort,
         exit_code: res.exit_code,
-        has_file_change: Boolean(res.has_file_change),
+        has_file_change: fileChangeInfo.hasFileChange,
+        file_change_status: fileChangeInfo.status,
+        file_change_source: fileChangeInfo.source,
         duration_ms: res.duration_ms,
         retries_429: res.retries_429 || 0,
+        retries_stall: initialStall ? 1 : 0,
+        ...(initialStall ? { initial_stall: initialStall } : {}),
         summary_file: w.attempt_summary_file,
         run_log_file: w.attempt_run_log_file,
         telemetry: res.telemetry,
         summary_preview: String(res.summary || '').slice(0, 2048),
+        diagnostics_warnings: [
+          diagnostics.duplicate_full_reads && '存在已预取或重复的全文读取',
+          diagnostics.cross_disk_searches && '存在跨盘搜索',
+          diagnostics.full_reads_after_test && '测试通过后仍有全文读取',
+          fileChangeInfo.status === 'unknown' && 'FILE_CHANGE_STATUS_UNKNOWN',
+        ].filter(Boolean),
       };
     },
   });
 
-  return dagOut;
+  if (!task?.task_id || process.platform !== 'win32') return runPool();
+  // 每个并发池独占一个标记，进程退出时由系统回收。
+  const marker = net.createServer(socket => socket.destroy());
+  const prefix = workerPipePrefix(getHarnessPaths().LOGS_DIR, task.task_id);
+  marker.listen(prefix + randomUUID());
+  await once(marker, 'listening');
+  try {
+    return await runPool();
+  } finally {
+    marker.close();
+  }
 }
 
 export async function runPipelineCore({
@@ -645,6 +799,8 @@ export async function runPipelineCore({
   maxFixRounds = 2,
   autoArchive = false,
   concurrencyCfg,
+  watchdog = {},
+  toolchain,
   resolveWorkerFn,
   runVerifyFn,
   runJudgeFn,
@@ -666,6 +822,15 @@ export async function runPipelineCore({
   const plan = planWorkerBatches(workers, concurrencyCfg, allowCoarseSlice);
   if (plan.code) return plan;
   if (dryRun) return { ok: true, action: 'pipeline-dry-run', tier, auto_fix: autoFix, workers, ...plan, exit_code: 0 };
+  emitHarnessReport({
+    phase: '二级 DAG 开始执行',
+    progress: `Codex 已根据一级粗拆生成 ${workers.length} 个互斥微切片，开始并行施工。`,
+    resultAndReason: `DAG 校验通过，当前层级为 ${tier}，并发上限为 ${plan.max_concurrent}。`,
+    handling: '按依赖关系派发 fast-coder 或 dev-worker，并在批次完成后统一验证。',
+    taskId: task?.task_id,
+    attempt: task?.attempt,
+    workspace: task?.workspace,
+  });
   async function beginAttempt() {
     const statusRes = await updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
     task = {
@@ -712,15 +877,28 @@ export async function runPipelineCore({
       task,
       maxConcurrent: plan.max_concurrent,
       channel: concurrencyCfg.channel,
+      ...watchdog,
       codexBin,
       codexHome,
       actionName: 'parallel',
     });
     if (poolRes.ok === false) {
+      emitHarnessReport({
+        phase: '二级 DAG 执行中断', severity: 'error',
+        progress: 'Codex Worker 池未能正常完成。',
+        resultAndReason: `执行器返回 ${poolRes.code || poolRes.exit_code || '未知错误'}，对应日志已保留。`,
+        handling: '停止继续派发，保留已产生的修改和证据，进入阻塞处理。', taskId: task?.task_id, attempt: task?.attempt, workspace: task?.workspace,
+      });
       const stale = await markBlockedSafely();
       return stale || { ...poolRes, stage: 'parallel' };
     }
     if (poolRes.results.some((r) => r.exit_code !== 0)) {
+      emitHarnessReport({
+        phase: '微切片执行失败', severity: 'error',
+        progress: `Codex 已完成 ${poolRes.results.filter((r) => r.exit_code === 0).length}/${poolRes.results.length} 个微切片。`,
+        resultAndReason: `存在失败或超时单元，真实退出码和文件变更状态已写入运行日志。`,
+        handling: '根据失败类型决定自动修复、定向重试或标记阻塞。', taskId: task?.task_id, attempt: task?.attempt, workspace: task?.workspace,
+      });
       const quotaFailed = poolRes.results.filter((r) => r.exit_code === 75);
       if (quotaFailed.length > 0) {
         const quotaLabels = quotaFailed.map((r) => r.label);
@@ -736,16 +914,29 @@ export async function runPipelineCore({
         };
       }
       const timedOutWithEdits = poolRes.results
-        .filter((r) => r.exit_code === 124 && r.has_file_change)
+        .filter((r) => (r.exit_code === 124 || r.exit_code === 126) && r.has_file_change)
+        .map((r) => r.label);
+      const stalledWithEdits = poolRes.results
+        .filter((r) => r.exit_code === 126 && r.has_file_change)
+        .map((r) => r.label);
+      const changeStatusUnknown = poolRes.results
+        .filter((r) => (r.exit_code === 124 || r.exit_code === 126) && r.file_change_status === 'unknown')
         .map((r) => r.label);
       const stale = await markBlockedSafely();
       if (stale) return stale;
+      const resumeHints = [];
+      if (timedOutWithEdits.length) {
+        resumeHints.push(`异常中断节点 ${timedOutWithEdits.join(',')} 已产生文件变更，请保留工作区改动并执行定向验证/收尾修复，无需整批重跑。`);
+      }
+      if (changeStatusUnknown.length) {
+        resumeHints.push(`节点 ${changeStatusUnknown.join(',')} 的文件变更状态未知，请先检查工作区差异后再决定是否重试。`);
+      }
       return {
         ok: false, stage: 'parallel', exit_code: 1,
-        ...(timedOutWithEdits.length ? {
-          timed_out_with_edits: timedOutWithEdits,
-          resume_hint: `超时节点 ${timedOutWithEdits.join(',')} 已产生文件变更，请保留工作区改动并执行定向验证/收尾修复，无需整批重跑。`,
-        } : {}),
+        ...(timedOutWithEdits.length ? { timed_out_with_edits: timedOutWithEdits } : {}),
+        ...(stalledWithEdits.length ? { stalled_with_edits: stalledWithEdits } : {}),
+        ...(changeStatusUnknown.length ? { change_status_unknown: changeStatusUnknown } : {}),
+        ...(resumeHints.length ? { resume_hint: resumeHints.join(' ') } : {}),
         ...plan, ...poolRes,
       };
     }
@@ -761,7 +952,7 @@ export async function runPipelineCore({
     if (!inspectData.ok || inspectData.task.execution_token !== task.execution_token) {
       return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
     }
-    const precheck = await runPreJudgeChecksAsync({ workspace: task.workspace, inspectSnapshot: inspectData, requireVerifyLog: false });
+    const precheck = await runPreJudgeChecksAsync({ workspace: task.workspace, inspectSnapshot: inspectData, toolchain, requireVerifyLog: false });
     const skipVerifyForStaticPrecheck = !precheck.ok && tier !== 'L0' && autoFix &&
       (inspectData.scope_violations || []).length <= 10 &&
       (precheck.blocking_issues || []).some((issue) => [
@@ -771,6 +962,14 @@ export async function runPipelineCore({
     verifyRes = skipVerifyForStaticPrecheck
       ? { skipped: true, reason: 'precheck_failed', exit_code: 0, steps: [] }
       : await runVerifyFn(task);
+    emitHarnessReport({
+      phase: '验证阶段完成', severity: verifyRes.exit_code === 0 && precheck.ok ? 'info' : 'error',
+      progress: 'Codex 已完成当前轮次的静态预检和增量验证。',
+      resultAndReason: verifyRes.exit_code === 0 && precheck.ok ? '预检和验证均通过。' : `验证未通过，返回码为 ${verifyRes.exit_code}，失败原因已保留在验证摘要中。`,
+      handling: verifyRes.exit_code === 0 && precheck.ok ? '进入独立代码评审。' : '根据错误指纹生成定向修复切片或触发阻塞。',
+      taskId: task?.task_id, attempt: task?.attempt,
+      workspace: task?.workspace,
+    });
     const latest = resolveTaskCore({ task: task.task_id });
     if (!latest.ok || latest.task.execution_token !== task.execution_token) {
       return { ok: false, code: 'STALE_TASK_ATTEMPT', exit_code: 2 };
@@ -789,8 +988,8 @@ export async function runPipelineCore({
     ])).digest('hex');
 
     let nonFixableReason = '';
-    if (verifyRes.code === 'NO_VERIFY_PLAN') {
-      nonFixableReason = 'NO_VERIFY_PLAN';
+    if (['NO_VERIFY_PLAN', 'MISSING_TOOLCHAIN'].includes(verifyRes.code)) {
+      nonFixableReason = verifyRes.code;
     } else if (failedSteps.length > 0 && failedSteps.every((step) => /ENOENT/i.test(String(step.diagnostic || ''))) &&
         !(precheck.blocking_issues || []).length && !(inspectData.scope_violations || []).length) {
       nonFixableReason = 'MISSING_TOOLCHAIN';
@@ -831,6 +1030,7 @@ export async function runPipelineCore({
       task,
       maxConcurrent: 1,
       channel: concurrencyCfg.channel,
+      ...watchdog,
       codexBin,
       codexHome,
       actionName: 'parallel',
@@ -858,8 +1058,18 @@ export async function runPipelineCore({
     return { ok: false, stage: 'verify_revision_drift', code: 'VERIFY_REVISION_MISMATCH', exit_code: 2 };
   }
   const judge = runJudgeFn ? await runJudgeFn(task) : null;
+  if (judge) {
+    emitHarnessReport({
+      phase: '独立评审完成', severity: judge.ok ? 'info' : 'error',
+      progress: 'Codex code-reviewer 已完成当前版本的独立评审。',
+      resultAndReason: judge.ok ? '评审证据和四维评分满足归档条件。' : `评审未通过，原因和阻塞项已写入裁判报告。`,
+      handling: judge.ok ? '执行归档并结束当前流程。' : '根据阻塞项生成定向修复，并在修复后重新验证。',
+      taskId: task?.task_id, attempt: task?.attempt,
+        workspace: task?.workspace,
+    });
+  }
   if (judge && !judge.ok) {
-    if (judge.code !== 'JUDGE_REVISION_DRIFT' && judge.code !== 'JUDGE_IN_PROGRESS') {
+    if (!judge.preflight_phase && judge.code !== 'JUDGE_REVISION_DRIFT' && judge.code !== 'JUDGE_IN_PROGRESS') {
       const targetPhase = judge.code === 'JUDGE_BUDGET_EXHAUSTED' || Number(task.attempt || 0) >= MAX_TASK_ATTEMPTS ? 'BLOCKED' : 'FIX_REQUIRED';
       const route = judge.code === 'JUDGE_IMPL_FIX_LIMIT' ? 'IMPL_FIX' : undefined;
       const stale = await transitionPhaseSafely(targetPhase, route ? { route } : {});
@@ -873,5 +1083,13 @@ export async function runPipelineCore({
   }
   const archiveRes = autoArchive ? await archiveTaskCore({ task: task.task_id }) : null;
   if (archiveRes && !archiveRes.ok) return { ...archiveRes, stage: 'archive_failed', archive: archiveRes };
+  emitHarnessReport({
+    phase: 'Harness 流程完成',
+    progress: 'Codex 已完成施工、验证和评审闭环。',
+    resultAndReason: '当前版本满足既定门禁，未发现需要继续修复的阻塞项。',
+    handling: archiveRes ? '已归档并清理活动状态。' : '保留当前状态，等待调用方执行归档。',
+    taskId: task?.task_id, attempt: task?.attempt,
+    workspace: task?.workspace,
+  });
   return { ok: true, stage: 'done', ...plan, fix_rounds: fixRounds, verify: verifyRes, judge, ...(archiveRes ? { archive: archiveRes } : {}), exit_code: 0 };
 }

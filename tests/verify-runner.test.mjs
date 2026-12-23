@@ -214,3 +214,56 @@ test('--full 强制忽略 changed-files 范围收窄，输出 full_mode: true', 
     else process.env.PATH = prevPath;
   }
 });
+
+test('run-verify: 解析前导环境变量赋值并拒绝复杂表达式', async () => {
+  const { parseLeadingEnvAssignments } = await import('../scripts/run-verify.mjs');
+  const simple = parseLeadingEnvAssignments('CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./... ');
+  assert.deepEqual(simple.env, { CGO_ENABLED: '0', GOOS: 'linux', GOARCH: 'amd64' });
+  assert.equal(simple.command, 'go build ./...');
+  const quoted = parseLeadingEnvAssignments(`FOO="a b" BAR='c d' node -e "console.log(1)"`);
+  assert.deepEqual(quoted.env, { FOO: 'a b', BAR: 'c d' });
+  assert.equal(quoted.command, 'node -e "console.log(1)"');
+  assert.equal(parseLeadingEnvAssignments('DIR="C:\\temp\\go" go test').env.DIR, 'C:\\temp\\go');
+  assert.throws(() => parseLeadingEnvAssignments('DIR="$HOME" go test'), /复杂 Shell 表达式/);
+  const plain = parseLeadingEnvAssignments('go test ./...');
+  assert.equal(plain.env, null);
+  assert.equal(plain.command, 'go test ./...');
+  assert.throws(() => parseLeadingEnvAssignments('FOO=a;rm go build'), /复杂 Shell 表达式/);
+  assert.throws(() => parseLeadingEnvAssignments('FOO=1'), /缺少可执行命令/);
+  assert.throws(() => parseLeadingEnvAssignments('FOO="unclosed go build'), /引号未闭合/);
+});
+
+test('run-verify: PlanVerify 前导环境变量在 Windows PowerShell 下注入子进程 env', (context) => {
+  const root = makeTempDir('verify-env-prefix-');
+  context.after(() => rmTempDir(root));
+  const planPath = path.join(root, 'plan.md');
+  writeFile(planPath, [
+    '## 验证',
+    '- `TEST_ENV_A=hello TEST_ENV_B="world 2" node -e "process.exit(process.env.TEST_ENV_A===\'hello\'&&process.env.TEST_ENV_B===\'world 2\'?0:9)"`',
+  ].join('\n'));
+  const res = runNode(runner, ['--dir', root, '--plan', planPath, '--plan-mode', 'override']);
+  assert.equal(res.status, 0, res.stdout || res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.steps[0].exit_code, 0);
+});
+
+test('run-verify: Go 工具链缺失时返回 MISSING_TOOLCHAIN 而非 NO_VERIFY_PLAN', (context) => {
+  const root = makeTempDir('verify-go-missing-');
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(root, 'go.mod'), 'module example.com/demo\n\ngo 1.22\n');
+  const prevPath = process.env.PATH;
+  const emptyBin = path.join(root, 'empty-bin');
+  fs.mkdirSync(emptyBin, { recursive: true });
+  try {
+    const res = runNode(runner, ['--dir', root], { env: { PATH: emptyBin } });
+    assert.equal(res.status, 2, res.stdout || res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, 'MISSING_TOOLCHAIN');
+    assert.deepEqual(parsed.missing_toolchains, ['go']);
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+  }
+});

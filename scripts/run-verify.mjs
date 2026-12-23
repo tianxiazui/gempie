@@ -203,7 +203,7 @@ function readConfigObject(file) {
   return config;
 }
 
-function detectManifestStacks(targetDir) {
+function detectManifestStacks(targetDir, tools) {
   const stacks = [];
   const pkgPath = path.join(targetDir, 'package.json');
   if (fs.existsSync(pkgPath)) {
@@ -231,7 +231,7 @@ function detectManifestStacks(targetDir) {
     if (pChecks.length) stacks.push({ name: 'Python', parallelChecks: pChecks, serialSteps: [], skippedSteps: [] });
   }
   if (fs.existsSync(path.join(targetDir, 'go.mod'))) {
-    const goBin = resolveCommand('go');
+    const goBin = tools ? tools.go : resolveCommand('go');
     const parallelChecks = [
       { stage: 'Typecheck', cmd: goBin || 'go', args: ['vet', './...'] },
       { stage: 'Test', cmd: goBin || 'go', args: ['test', './...'] },
@@ -245,7 +245,15 @@ function detectManifestStacks(targetDir) {
     }
   }
   if (fs.existsSync(path.join(targetDir, 'Cargo.toml'))) {
-    stacks.push({ name: 'Rust', parallelChecks: [{ stage: 'Typecheck', cmd: 'cargo', args: ['check'] }, { stage: 'Test', cmd: 'cargo', args: ['test'] }], serialSteps: [], skippedSteps: [] });
+    const cargo = tools ? tools.cargo : resolveCommand('cargo');
+    const checks = [
+      { stage: 'Typecheck', cmd: cargo || 'cargo', args: ['check'] },
+      { stage: 'Test', cmd: cargo || 'cargo', args: ['test'] },
+    ];
+    stacks.push({
+      name: 'Rust', parallelChecks: cargo ? checks : [], serialSteps: [],
+      skippedSteps: cargo ? [] : checks.map(step => ({ ...step, skipped: true, skip_reason: '未检测到 cargo 工具链' })),
+    });
   }
   return stacks;
 }
@@ -285,6 +293,47 @@ function configuredSteps(targetDir, changedFiles) {
   return [parallel, serial];
 }
 
+export function parseLeadingEnvAssignments(raw) {
+  let rest = String(raw || '').trim();
+  const env = {};
+  let hasAssignments = false;
+  while (rest.length > 0) {
+    const m = rest.match(/^([A-Za-z_][A-Za-z0-9_]*)=/);
+    if (!m) break;
+    const key = m[1];
+    let i = m[0].length;
+    let value = '';
+    if (rest[i] === '"' || rest[i] === "'") {
+      const quote = rest[i++];
+      let closed = false;
+      while (i < rest.length) {
+        const ch = rest[i++];
+        if (quote === '"' && ch === '\\' && i < rest.length) {
+          if (!['"', '\\', '$', '`'].includes(rest[i])) value += '\\';
+          value += rest[i++];
+          continue;
+        }
+        if (quote === '"' && (ch === '$' || ch === '`')) throw new Error('环境变量赋值包含复杂 Shell 表达式');
+        if (ch === quote) { closed = true; break; }
+        value += ch;
+      }
+      if (!closed) throw new Error(`环境变量赋值引号未闭合: ${raw}`);
+      if (i < rest.length && !/\s/.test(rest[i])) throw new Error(`环境变量赋值语法不支持: ${raw}`);
+    } else {
+      const start = i;
+      while (i < rest.length && !/\s/.test(rest[i])) i++;
+      value = rest.slice(start, i);
+      if (/[;&|`$<>]/.test(value)) throw new Error(`环境变量赋值包含复杂 Shell 表达式: ${raw}`);
+    }
+    env[key] = value;
+    hasAssignments = true;
+    rest = rest.slice(i).trimStart();
+  }
+  if (!hasAssignments) return { env: null, command: rest };
+  if (!rest) throw new Error(`环境变量赋值缺少可执行命令: ${raw}`);
+  return { env, command: rest };
+}
+
 function planCommands(targetDir, planPath) {
   if (!planPath) return [];
   let text;
@@ -300,10 +349,12 @@ function planCommands(targetDir, planPath) {
     const raw = m[1].trim();
     if (!raw || /[\n\r]/.test(raw)) continue;
     const win = process.platform === 'win32';
+    const parsed = win ? parseLeadingEnvAssignments(raw) : { command: raw };
     out.push({
       stage: 'PlanVerify',
       cmd: win ? 'powershell.exe' : 'sh',
-      args: win ? ['-NoProfile', '-Command', raw] : ['-lc', raw],
+      args: win ? ['-NoProfile', '-Command', parsed.command] : ['-lc', parsed.command],
+      ...(parsed.env ? { env: parsed.env } : {}),
       cwd: targetDir,
       relDir: '',
       displayCommand: raw,
@@ -315,7 +366,7 @@ function planCommands(targetDir, planPath) {
 const contractStackLabel = (s) => (s.relDir ? `${s.name}:${s.relDir}` : s.name);
 const stackLabel = (s) => contractStackLabel(s);
 
-export function detectVerifyPlan(targetDir, forceSerial = false, { changedFiles, planPath, planMode = 'merge' } = {}) {
+export function detectVerifyPlan(targetDir, forceSerial = false, { changedFiles, planPath, tools, planMode = 'merge' } = {}) {
   const filesNorm = Array.isArray(changedFiles) ? changedFiles.map(relativePath) : undefined;
   const changes = !filesNorm || filesNorm.some((f) => !f) ? undefined : filesNorm;
   const configured = configuredSteps(targetDir, changes);
@@ -327,7 +378,7 @@ export function detectVerifyPlan(targetDir, forceSerial = false, { changedFiles,
   if (!configured && !forcePlan) {
     const dirs = ['', ...readEntries(targetDir).filter((e) => e.isDirectory() && !e.name.startsWith('.') && !ignoredDirs.has(e.name)).map((e) => e.name)];
     const projectDirs = dirs.filter((d) => manifests.some((f) => fs.existsSync(path.join(targetDir, d, f))));
-    for (const d of projectDirs) for (const s of detectManifestStacks(path.join(targetDir, d))) register(d, s);
+    for (const d of projectDirs) for (const s of detectManifestStacks(path.join(targetDir, d), tools)) register(d, s);
     if (stacks.length) {
       for (const d of new Set(['', ...projectDirs])) {
         for (const wd of webDirs) {
@@ -387,7 +438,7 @@ const stepLocation = (step, targetDir = '') => {
 
 function runStepAsync(step, targetDir, timeoutSec = DEFAULT_TIMEOUT_SEC, signal) {
   const startedAt = Date.now();
-  const env = { ...process.env, CI: 'true', NO_COLOR: '1', PAGER: 'cat' };
+  const env = { ...process.env, ...(step.env || {}), CI: 'true', NO_COLOR: '1', PAGER: 'cat' };
   delete env.NODE_TEST_CONTEXT;
   return new Promise((resolve) => {
     let tempBuildDir = '', execArgs = step.args;
@@ -435,6 +486,7 @@ function runStepAsync(step, targetDir, timeoutSec = DEFAULT_TIMEOUT_SEC, signal)
 function writeVerifyLog(logPath, targetDir, mode, results, plan) {
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   const lines = [
+    ...(plan.attempt_id ? [`Attempt-ID: ${plan.attempt_id}`] : []),
     ...(plan.revision ? [`Workspace-SHA256: ${plan.revision}`] : []),
     `[VerifyGate] Target directory: ${targetDir}`,
     `[VerifyGate] Mode: ${mode} | Timestamp: ${new Date().toISOString()}`,
@@ -479,11 +531,13 @@ async function main() {
   const targetDir = path.resolve(typeof flags.dir === 'string' ? flags.dir : '.');
   if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) { process.stdout.write(JSON.stringify({ ok: false, code: 'DIR_NOT_FOUND', message: `目标目录不存在: ${targetDir}` }, null, 2) + '\n'); process.exitCode = 2; return; }
   const forceSerial = Boolean(flags.serial), timeoutSec = parseTimeoutSec(flags.timeout);
-  let currentRevision;
+  let currentRevision, tools;
   if (taskState) {
     const libFile = [fileURLToPath(new URL('./harness-lib.mjs', import.meta.url)), fileURLToPath(new URL('../../../../scripts/harness-lib.mjs', import.meta.url)), path.join(process.env.GEMPIE_HOME || path.join(os.homedir(), '.gempie'), 'scripts', 'harness-lib.mjs')].find((f) => fs.existsSync(f));
     if (!libFile) throw new Error('缺少任务快照模块 harness-lib.mjs');
     const lib = await import(pathToFileURL(libFile).href);
+    const runtime = await import(pathToFileURL(path.join(path.dirname(libFile), 'worker-runtime.mjs')).href);
+    tools = runtime.probeToolchain({ workDir: targetDir }).tools;
     if (lib.normalizeDirKey(targetDir) !== lib.normalizeDirKey(taskState.workspace)) throw new Error('WORKSPACE_MISMATCH: 验证目录与任务目录不一致');
     const scope = taskState.scope?.length ? taskState.scope : lib.extractScopeEntries(flags.planPath ? fs.readFileSync(flags.planPath, 'utf8') : '');
     if (!dryRun && scope.length) currentRevision = () => { const snap = lib.captureSnapshot(targetDir, { scope, ignorePaths: taskState.ignore_paths, workspaceDefaultIgnores: taskState.workspace_default_ignores }); const rev = lib.workspaceRevision(snap, scope); if (!rev) throw new Error('无法取得完整 Scope 摘要'); return rev; };
@@ -491,9 +545,10 @@ async function main() {
   const revision = currentRevision?.();
   let plan;
   const effectiveChangedFiles = flags.full ? undefined : flags.changedFiles;
-  try { plan = detectVerifyPlan(targetDir, forceSerial, { changedFiles: effectiveChangedFiles, planPath: flags.planPath, planMode }); }
+  try { plan = detectVerifyPlan(targetDir, forceSerial, { changedFiles: effectiveChangedFiles, tools, planPath: flags.planPath, planMode }); }
   catch (e) { if (!dryRun && logPath) fs.writeFileSync(logPath, `[VerifyGate] 验证计划无效\n${e.message}\n`, 'utf8'); throw e; }
   plan.revision = revision;
+  plan.attempt_id = taskState?.execution_token || '';
   const hasExecutableStep = plan.parallel_checks.length > 0 || plan.serial_steps.length > 0;
   const mode = plan.parallel_checks.length === 0 ? 'serial' : 'parallel';
   if (dryRun && hasExecutableStep) {
@@ -506,10 +561,26 @@ async function main() {
     return;
   }
   if (!hasExecutableStep) {
-    const msg = '[VerifyGate] 未检测到可执行的标准验证命令，请按项目实际测试命令手工验证。';
-    const empty = { stage: 'VerifyPlan', command: '(no executable verification command detected)', exit_code: 2, duration_ms: 0, output: msg };
+    const missingTools = [...new Set(
+      (plan.skipped_steps || [])
+        .map((s) => String(s.skip_reason || '').match(/未检测到\s+([A-Za-z0-9_.-]+)\s+工具链/)?.[1])
+        .filter(Boolean)
+    )];
+    const hasMissingToolchain = missingTools.length > 0;
+    const code = hasMissingToolchain ? 'MISSING_TOOLCHAIN' : 'NO_VERIFY_PLAN';
+    const msg = hasMissingToolchain
+      ? `[VerifyGate] 缺少所需工具链（${missingTools.join(', ')}），无法执行对应验证命令。`
+      : '[VerifyGate] 未检测到可执行的标准验证命令，请按项目实际测试命令手工验证。';
+    const emptyCmd = hasMissingToolchain ? `(missing toolchain: ${missingTools.join(', ')})` : '(no executable verification command detected)';
+    const empty = { stage: 'VerifyPlan', command: emptyCmd, exit_code: 2, duration_ms: 0, output: msg };
     if (logPath && !dryRun) writeVerifyLog(logPath, targetDir, mode, [empty], plan);
-    process.stdout.write(JSON.stringify({ ok: false, code: 'NO_VERIFY_PLAN', target_dir: targetDir, mode, plan_mode: plan.plan_mode, contract_source: plan.contract_source, plan_merged_count: plan.plan_merged_count, skipped_stacks: plan.skipped_stacks, message: msg, steps: [{ stage: empty.stage, command: empty.command, exit_code: 2, duration_ms: 0 }] }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({
+      ok: false, code, target_dir: targetDir, mode, plan_mode: plan.plan_mode,
+      contract_source: plan.contract_source, plan_merged_count: plan.plan_merged_count,
+      skipped_stacks: plan.skipped_stacks, skipped_steps: plan.skipped_steps.map((s) => ({ stage: s.stage, command: formatStepCmd(s), skipped: true, skip_reason: s.skip_reason, ...stepLocation(s, targetDir) })),
+      ...(hasMissingToolchain ? { missing_toolchains: missingTools } : {}),
+      message: msg, steps: [{ stage: empty.stage, command: empty.command, exit_code: 2, duration_ms: 0 }],
+    }, null, 2) + '\n');
     process.exitCode = 2; return;
   }
   const results = plan.skipped_steps.map((s) => ({ stage: s.stage, command: formatStepCmd(s), ...stepLocation(s, targetDir), exit_code: 0, duration_ms: 0, output: '', skipped: true, skip_reason: s.skip_reason }));

@@ -1,5 +1,34 @@
 # 修改记录
 
+## v1.3.3（2026 年 12 月 23 日）
+
+本版以 `9a1c1e9` (`v1.3.2`) 为基础，发布包为 `Gempie-20261223.zip`。
+
+### 环境探测、验证兼容性与快照
+
+- 统一模型目录解析（`resolveModelCatalogPath` 读取 `config.toml` 的 `model_catalog_json`）、工具链探测（`probeToolchain` / `formatToolchainHint`）以及 Windows `PlanVerify` 命令的前导环境变量解析（`parseLeadingEnvAssignments` 注入子进程 `env`）。缺少验证工具链时返回 `MISSING_TOOLCHAIN`。
+- `Scope` 快照改用流式 SHA-256（`captureScopeDigestSnapshot` / `hasScopeSnapshotChanged`）；并行执行结果合并 `fileChange` 事件与 Scope 快照并输出 `file_change_status` / `file_change_source`，变更状态未知时标记 `FILE_CHANGE_STATUS_UNKNOWN`。
+- Zero-Git 快照默认排除 `.tools` 工具链目录，避免本地编译器与标准库文件导致 Scope 越界或快照截断。
+
+### 终审前置预检、停滞分层与诊断
+
+- `runLockedJudge` 在派发与预留配额前统一校验 Scope、验证结果与工作区版本：越界返回 `SCOPE_DRIFT_BEFORE_JUDGE`，验证失败返回 `VERIFY_FAILED`，缺失/过期/无效返回 `VERIFY_EVIDENCE_MISSING`；`rejectPreflight` 覆盖 `EXEC` 与 `READY_FOR_ACCEPT` 阶段。
+- VerifyGate 与裁判报告写入 `Attempt-ID`，终审前校验验证证据、裁判证据与当前工作区版本属于同一执行轮次；`splitJudgeReviewerSections` 仅剥离文档开头连续元数据头，避免误删正文引用。
+- `resolveWorkerStallTimeoutSec` 按角色分层设置默认静默超时（`file-searcher`/`fast-coder` 120s、`code-reviewer` 150s、`dev-worker` 180s、`turbo` 75s），记录静默停滞、通道降级与命令读取/跨盘搜索统计（`trackWorkerCommands` 按引号感知分段）；`app-server` 仅以 `turn/completed` 作为成功完成判定并保留 `rc=126` 快照兜底与 `exec` 降级重试。
+- `reserveJudgeCalls` 文件替换增加重试；`assets/subagents/dev-worker.md` 补充读取与完成收敛约束。
+
+### 一级粗拆交接、实时回报桥与 CLI 诊断
+
+- 新增 `scripts/harness-report.mjs` 与 `assets/hooks/codex-report-inbox.js`，支持将 Codex 阶段进展以三段式消息（进展、结果与原因、处理结果）同步至 Gemini `PostToolUse` Hook（仅在显式技能会话触发，严格按工作区与任务编号过滤，共用 `.lock` 文件锁并支持 15 秒过期锁回收、5MB 日志轮转与原子重命名重试）。
+- `apply-config.mjs` 与 `verify.mjs` 纳入 `harness-report.mjs` 与 `codex-report-inbox.js`；Gemini `PostToolUse` `matcher` 收敛至 `run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content`，Magpie Hook 仅绑定 `['agy', 'antigravity']`。
+- `codex-worker.mjs` 新增 `--coarse-plan`（支持超过 12000 字符显式报错 `COARSE_PLAN_TOO_LARGE`，且 `--dry-run` 不写入实时回报），同步完善 `codex-worker.mjs` / `handoff.mjs` 的 `--help`、参数错误提示及 `handoff.mjs doctor --task` 命名管道活动与归档条件只读诊断。
+- 同步更新 `README.md`、`assets/instructions/codex-instructions.md` 与 `assets/skills/harness-auto/SKILL.md`。
+
+### 回归验证
+
+- 新增 `tests/harness-report.test.mjs` 并扩展 `tests/handoff.test.mjs`、`tests/verify-config.test.mjs`、`tests/verify-runner.test.mjs`、`tests/worker-core.test.mjs`。
+- 全量 `verify.ps1` 自检通过 `32/32` 项，12 个测试文件 `174/174` 用例通过（`fail 0`、`skipped 0`），`git diff --check` 通过。
+
 ## v1.3.2（2026 年 12 月 20 日）
 
 本版以 `cf3a763` (`v1.3.1`) 为基础，发布包为 `Gempie-20261220.zip`。

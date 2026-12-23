@@ -90,6 +90,10 @@ Gempie 采用「开发文件夹 + 本机操控文件夹」双层分离架构，�
 
 ### 归档门禁
 
+使用 `handoff.mjs doctor --json` 查看各阶段任务数量、更新时间、运行中的 Worker 池与内核锁。指定 `--task <id>` 可额外检查该任务的归档条件。活动状态为 `null` 表示系统无法读取命名管道。确认任务编号后使用 `handoff.mjs archive --task <id>` 执行归档。
+
+任务终审使用与归档相同的工作区版本检查。验证状态包括 `valid`、`missing`、`stale`、`failed`、`invalid`。执行中的任务缺少有效证据时保持当前轮次，验证失败或 Scope 越界时进入 `FIX_REQUIRED`，达到轮次上限时进入 `BLOCKED`。
+
 `handoff.mjs archive` 在归档前强制检查以下条件：
 
 - 任务处于 `EXEC` 或 `READY_FOR_ACCEPT`（施工完工后保持 `EXEC`，通过验证与裁判即可直接 `archive`，或先走 `status --phase READY_FOR_ACCEPT`）。

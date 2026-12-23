@@ -37,11 +37,13 @@ const TOOL_ITEM_TYPES = new Set(['command_execution', 'mcp_tool_call', 'file_cha
 const pathLookupCache = new Map();
 const execProbeCache = new Map();
 
-export function findPathExecutable(cmdName, { noCache = false } = {}) {
-  if (!noCache && pathLookupCache.has(cmdName)) return pathLookupCache.get(cmdName);
-  const pathEnv = process.env.PATH || '';
+export function findPathExecutable(cmdName, { noCache = false, env = process.env } = {}) {
+  const useCache = env === process.env;
+  if (useCache && !noCache && pathLookupCache.has(cmdName)) return pathLookupCache.get(cmdName);
+  const pathKey = Object.keys(env || {}).find((k) => k.toLowerCase() === 'path') || 'PATH';
+  const pathEnv = String(env?.[pathKey] || '');
   const dirs = pathEnv.split(path.delimiter).map((d) => d.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean);
-  const exts = process.platform === 'win32' ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';') : [''];
+  const exts = process.platform === 'win32' ? (env?.PATHEXT || process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';') : [''];
   let found = null;
   outer: for (const dir of dirs) {
     for (const ext of exts) {
@@ -51,8 +53,51 @@ export function findPathExecutable(cmdName, { noCache = false } = {}) {
       }
     }
   }
-  pathLookupCache.set(cmdName, found);
+  if (useCache) pathLookupCache.set(cmdName, found);
   return found;
+}
+
+export function probeToolchain({ workDir = '', env = process.env, noCache = false, controlRoot } = {}) {
+  const effectiveEnv = buildChildEnvWithManagedBin(env, controlRoot || getHarnessPaths().CONTROL_ROOT);
+  const rgBin = env === process.env
+    ? findRipgrepBinary({ noCache, controlRoot })
+    : (findPathExecutable('rg', { noCache, env: effectiveEnv }) || (() => {
+        const root = controlRoot || getHarnessPaths().CONTROL_ROOT;
+        const cand = path.join(path.resolve(root), 'bin', process.platform === 'win32' ? 'rg.exe' : 'rg');
+        return isExistingFile(cand) ? cand : null;
+      })());
+  const tools = {
+    node: findPathExecutable('node', { noCache, env: effectiveEnv }),
+    rg: rgBin,
+    go: findPathExecutable('go', { noCache, env: effectiveEnv }),
+    gofmt: findPathExecutable('gofmt', { noCache, env: effectiveEnv }),
+    cargo: findPathExecutable('cargo', { noCache, env: effectiveEnv }),
+  };
+  const project = {
+    has_go: Boolean(workDir && isExistingFile(path.join(workDir, 'go.mod'))),
+    has_node: Boolean(workDir && isExistingFile(path.join(workDir, 'package.json'))),
+    has_rust: Boolean(workDir && isExistingFile(path.join(workDir, 'Cargo.toml'))),
+  };
+  const missing = [];
+  if (project.has_go) {
+    if (!tools.go) missing.push('go');
+    if (!tools.gofmt) missing.push('gofmt');
+  }
+  if (project.has_rust && !tools.cargo) missing.push('cargo');
+  return { tools, project, missing };
+}
+
+export function formatToolchainHint(toolchain) {
+  if (!toolchain?.missing?.length) return '';
+  const relevant = new Set(['node', 'rg']);
+  if (toolchain.project?.has_go) { relevant.add('go'); relevant.add('gofmt'); }
+  if (toolchain.project?.has_rust) relevant.add('cargo');
+  const lines = ['[本机工具链]'];
+  for (const name of relevant) {
+    lines.push(`${name}: ${toolchain.tools?.[name] ? 'available' : 'unavailable'}`);
+  }
+  lines.push('[执行约束] 禁止跨磁盘搜索缺失的编译器；继续完成本切片代码修改；摘要中明确记录待验证项目；全量验证由调度器统一执行。');
+  return lines.join('\n');
 }
 
 export function findRipgrepBinary({ noCache = false, controlRoot } = {}) {
@@ -193,9 +238,17 @@ export function findCodexBinary({ explicitBin = '', noCache = false } = {}) {
   return { bin, version, is_override: false };
 }
 
+export function resolveModelCatalogPath(codexHome) {
+  const resolvedCodexHome = codexHome ? path.resolve(codexHome) : path.join(os.homedir(), '.codex');
+  const cfgPath = path.join(resolvedCodexHome, 'config.toml');
+  const srcTable = isExistingFile(cfgPath) ? parseTomlTable(readUtf8(cfgPath)) : null;
+  const rawCatalog = (srcTable?.getField('model_catalog_json') || 'magpie-desktop-models.json').trim();
+  return path.isAbsolute(rawCatalog) ? rawCatalog : path.resolve(resolvedCodexHome, rawCatalog);
+}
+
 export function loadCatalogModelSlugs(codexHome) {
   const slugs = new Set();
-  const catPath = path.join(codexHome, 'magpie-desktop-models.json');
+  const catPath = resolveModelCatalogPath(codexHome);
   const data = readJsonSafe(catPath, null);
   const list = Array.isArray(data) ? data : Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
   for (const m of list) {
@@ -457,7 +510,7 @@ function extractAnchoredFileExcerpt(content, specText, maxBytes, paddingLines = 
   return { content: chunks.join(''), lineRange: `${ranges.join(',')}/${totalLines}` };
 }
 
-function safeResolveInWorkspace(workDir, relPath) {
+export function safeResolveInWorkspace(workDir, relPath) {
   const rawRoot = path.resolve(workDir);
   const root = fs.existsSync(rawRoot) ? fs.realpathSync(rawRoot) : rawRoot;
   const abs = path.resolve(root, String(relPath || ''));
@@ -551,6 +604,18 @@ export function resolveWorkerTimeoutSec({ explicitTimeoutSec = undefined, agentN
   return 600;
 }
 
+export function resolveWorkerStallTimeoutSec({ explicitStallTimeoutSec = undefined, agentName = '', turbo = false } = {}) {
+  if (explicitStallTimeoutSec !== undefined && explicitStallTimeoutSec !== null && String(explicitStallTimeoutSec).trim() !== '') {
+    const n = Number(explicitStallTimeoutSec);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  if (turbo) return 75;
+  const role = normalizeAgentIdentity(agentName);
+  if (role === 'dev-worker') return 180;
+  if (role === 'code-reviewer') return 150;
+  return 120;
+}
+
 function readShapeHeader(shape, targetKey) {
   if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return '';
   const want = String(targetKey || '').toLowerCase();
@@ -598,10 +663,9 @@ export function resolveNativeCodexClient({ magpieDataDir = '', codexVersion = ''
 
 export function ensureSlimCodexConfig(codexHome) {
   const resolvedCodexHome = codexHome ? path.resolve(codexHome) : path.join(os.homedir(), '.codex');
+  const catalog = resolveModelCatalogPath(resolvedCodexHome);
   const cfgPath = path.join(resolvedCodexHome, 'config.toml');
   const srcTable = isExistingFile(cfgPath) ? parseTomlTable(readUtf8(cfgPath)) : null;
-  const rawCatalog = (srcTable?.getField('model_catalog_json') || 'magpie-desktop-models.json').trim();
-  const catalog = path.isAbsolute(rawCatalog) ? rawCatalog : path.resolve(resolvedCodexHome, rawCatalog);
   const baseUrl = srcTable?.getField('model_providers', 'magpie', 'base_url') || 'http://127.0.0.1:3425/v1';
   const slimConfigPath = path.join(getHarnessPaths().RUNTIME_DIR, 'harness-slim.config.toml');
   const slim = [
@@ -836,6 +900,84 @@ export function isQuotaOrRateLimitError(errorInfo, message) {
     || /out of credits|usageLimitExceeded|rate[_\s-]?limit|too many requests|\b429\b/i.test(String(message || ''));
 }
 
+function trackWorkerCommands(cwd, input) {
+  const prefetched = new Set();
+  const readFiles = new Set();
+  const fileKey = file => normalizeDirKey(path.resolve(cwd || '.', file));
+  for (const match of String(input).matchAll(/^<<<FILE_START path="([^"]+)" status="existing"/gm)) {
+    prefetched.add(fileKey(match[1]));
+  }
+  const counts = {
+    scope_prefetch_files: prefetched.size, read_commands: 0, duplicate_full_reads: 0,
+    cross_disk_searches: 0, verification_commands: 0, full_reads_after_test: 0,
+  };
+  let passedTest = false;
+  let lastTool = '';
+
+  function splitCommandSegments(commandText) {
+    const segments = [];
+    let current = '', quote = '';
+    for (const ch of String(commandText || '')) {
+      if (quote) { current += ch; if (ch === quote) quote = ''; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
+      if (ch === ';' || ch === '|' || ch === '&' || ch === '\n' || ch === '\r') {
+        if (current.trim()) segments.push(current.trim());
+        current = '';
+        continue;
+      }
+      current += ch;
+    }
+    if (current.trim()) segments.push(current.trim());
+    return segments;
+  }
+
+  function isVerificationSegment(segment) {
+    return /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:go\s+(?:test|vet|build)\b|node(?:\.exe)?\s+--(?:test|check)\b|npm\s+(?:test|run)\b|cargo\s+(?:test|check|build)\b|pytest\b)/i.test(segment);
+  }
+
+  function hasCrossDiskSearch(segment) {
+    if (!/^(?:rg\s+--files|where(?:\.exe)?\b|Get-ChildItem\b)/i.test(segment)) return false;
+    const drive = path.parse(path.resolve(cwd || '.')).root.slice(0, 1).toLowerCase();
+    return [...segment.matchAll(/(?:^|[\s"'=])([a-z]):[\\/]/gi)]
+      .some((match) => match[1].toLowerCase() !== drive);
+  }
+
+  function completed(item) {
+    lastTool = item.type;
+    if (!['commandExecution', 'command_execution'].includes(item.type)) return;
+    const command = String(item.command || '');
+    const segments = splitCommandSegments(command);
+    if (segments.some(isVerificationSegment)) {
+      counts.verification_commands++;
+      if ((item.exitCode ?? item.exit_code) === 0 && segments.some((segment) => /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:go\s+test\b|node(?:\.exe)?\s+--test\b|npm\s+test\b|cargo\s+test\b|pytest\b)/i.test(segment))) passedTest = true;
+    }
+    if (process.platform === 'win32' && segments.some(hasCrossDiskSearch)) counts.cross_disk_searches++;
+    for (const segment of segments) {
+      if (!/\b(?:Get-Content|cat|rg|Select-String)\s/i.test(segment)) continue;
+      counts.read_commands++;
+      if (/-TotalCount|-Tail|-Head|Select-Object|\|\s*head\b|\|\s*tail\b/i.test(segment)) continue;
+      for (const match of segment.matchAll(/\b(?:Get-Content|cat)\s+(?:-(?:LiteralPath|Path|Raw)\s+)*(?:"([^"]+)"|'([^']+)'|([^\s;|'"()]+))/gi)) {
+        const file = match[1] || match[2] || match[3];
+        if (/^[-$]|[*?]/.test(file)) continue;
+        const key = fileKey(file);
+        if (prefetched.has(key) || readFiles.has(key)) counts.duplicate_full_reads++;
+        if (passedTest) counts.full_reads_after_test++;
+        readFiles.add(key);
+      }
+    }
+  }
+
+  function diagnostics(started, intervals, finishedAt, lastEventAt, reason) {
+    const active = [...started.values()].map(start => [start, finishedAt]);
+    return {
+      ...counts, last_tool_type: lastTool, tool_active: started.size > 0,
+      tool_duration_ms: mergeIntervalsMs([...intervals, ...active]),
+      last_progress_at: new Date(lastEventAt).toISOString(), termination_reason: reason,
+    };
+  }
+  return { completed, diagnostics, started(type) { lastTool = type; } };
+}
+
 export async function runAppServerWorker(wsUrl, {
   cwd, input, instructions = '', model = '', effort = '', subagentEffort = '',
   enableSubagentLimits = false, serviceTier = '', sandbox = 'workspace-write',
@@ -847,6 +989,7 @@ export async function runAppServerWorker(wsUrl, {
   if (typeof WebSocketImpl !== 'function') {
     throw Object.assign(new Error('当前 Node 运行时不支持 WebSocket，无法直连 app-server'), { code: 'WEBSOCKET_UNAVAILABLE' });
   }
+  const commands = trackWorkerCommands(cwd, input);
   const startedAt = nowFn();
   const enforcedEffort = enforceLunaMaxEffort(model, effort);
   ensureDir(path.dirname(runLogFile));
@@ -860,7 +1003,10 @@ export async function runAppServerWorker(wsUrl, {
   let seq = 1;
   const pending = new Map();
   let lastEventAt = startedAt;
+  let lastEventMethod = 'init';
+  let lastItemType = '';
   let firstTokenSeen = false;
+  let completionEventSeen = false;
   let settled = false;
   let timedOut = false;
   let stalled = false;
@@ -887,13 +1033,17 @@ export async function runAppServerWorker(wsUrl, {
       pending.clear();
       closeWs();
       logStream.end();
-      const dur = nowFn() - startedAt;
+      const finishedAt = nowFn();
+      const dur = finishedAt - startedAt;
+      const silenceMs = Math.max(0, finishedAt - lastEventAt);
       const toolDurationMs = mergeIntervalsMs(toolIntervals);
       const llmDurationMs = toolDurationMs > 0 && toolDurationMs < dur ? Math.max(1, dur - toolDurationMs) : dur;
       const exitCode = timedOut ? 124 : stalled ? 126 : (code ?? 1);
       resolve({
         exit_code: exitCode,
         channel: 'app-server',
+        diagnostics: commands.diagnostics(toolStarts, toolIntervals, finishedAt, lastEventAt,
+          timedOut ? 'APP_SERVER_TIMEOUT' : stalled ? 'APP_SERVER_STALLED' : exitCode ? 'APP_SERVER_FAILED' : 'COMPLETED'),
         timed_out: timedOut,
         stalled,
         session_id: threadId,
@@ -903,6 +1053,12 @@ export async function runAppServerWorker(wsUrl, {
         duration_ms: dur,
         tool_calls: toolCalls,
         effort: enforcedEffort,
+        last_event_method: lastEventMethod,
+        last_item_type: lastItemType,
+        silence_ms: silenceMs,
+        first_token_seen: firstTokenSeen,
+        completion_event_seen: completionEventSeen,
+        stall_timeout_sec: stallTimeoutSec,
         telemetry: measureTelemetry(latestUsage, Math.max(requests, 1), llmDurationMs, dur),
       });
     };
@@ -910,8 +1066,13 @@ export async function runAppServerWorker(wsUrl, {
     const watchdog = setInterval(() => {
       const now = nowFn();
       if (timeoutSec > 0 && now - startedAt > timeoutSec * 1000) { timedOut = true; return finish(124, 'APP_SERVER_TIMEOUT'); }
-      const silenceLimit = (firstTokenSeen ? stallTimeoutSec : ttftTimeoutSec) * 1000;
-      if (silenceLimit > 0 && now - lastEventAt > silenceLimit) { stalled = true; return finish(126, 'APP_SERVER_STALLED'); }
+      const silenceLimitSec = firstTokenSeen ? stallTimeoutSec : ttftTimeoutSec;
+      const silenceLimit = silenceLimitSec * 1000;
+      if (silenceLimit > 0 && now - lastEventAt > silenceLimit) {
+        stalled = true;
+        const silenceMs = Math.max(0, now - lastEventAt);
+        return finish(126, `APP_SERVER_STALLED (last=${lastEventMethod}/${lastItemType || '-'}, silence=${silenceMs}ms, firstToken=${firstTokenSeen}, limit=${silenceLimitSec}s)`);
+      }
     }, 1000);
     watchdog.unref?.();
 
@@ -951,17 +1112,23 @@ export async function runAppServerWorker(wsUrl, {
         } else if (!params.item?.type && !params.itemId) return;
       } else if (!method.startsWith('turn/')) return;
       lastEventAt = nowFn();
+      lastEventMethod = method;
+      if (params.item?.type) lastItemType = String(params.item.type);
+      else if (method === 'turn/started' || method === 'turn/completed' || method === 'thread/tokenUsage/updated') lastItemType = '';
 
       if (method === 'turn/started') {
         requests++;
       } else if (method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta') {
         firstTokenSeen = true;
       } else if (method === 'item/started' && APP_SERVER_TOOL_ITEM_TYPES.has(params.item?.type)) {
+        completionEventSeen = false;
+        commands.started(params.item.type);
         toolStarts.set(params.item.id ?? params.item.type, lastEventAt);
       } else if (method === 'item/completed' && params.item) {
         firstTokenSeen = true;
         if (APP_SERVER_TOOL_ITEM_TYPES.has(params.item.type)) {
           toolCalls++;
+          commands.completed(params.item);
           if (params.item.type === 'fileChange') hasFileChange = true;
           const key = params.item.id ?? params.item.type;
           const toolStart = toolStarts.get(key);
@@ -981,6 +1148,7 @@ export async function runAppServerWorker(wsUrl, {
           }
         }
         if (turn.status === 'completed') {
+          completionEventSeen = true;
           if (summaryFile) writeUtf8(summaryFile, lastMsg);
           return finish(0);
         }
@@ -1010,6 +1178,8 @@ export async function runAppServerWorker(wsUrl, {
       if (!msg || typeof msg !== 'object') return;
       if (msg.id !== undefined && pending.has(msg.id) && !msg.method && ('result' in msg || msg.error)) {
         lastEventAt = nowFn();
+        lastEventMethod = 'rpc/response';
+        lastItemType = '';
         const p = pending.get(msg.id);
         pending.delete(msg.id);
         if (msg.error) {
@@ -1090,6 +1260,7 @@ export async function runCodexStreaming(codexBin, args, {
   timeoutSec = 900, stallTimeoutSec = 120, ttftTimeoutSec = 60, nowFn = Date.now, spawnFn = spawn,
   codexHome = '', onRateLimit = null,
 }) {
+  const commands = trackWorkerCommands(cwd, input);
   const startedAt = nowFn();
   ensureDir(path.dirname(runLogFile));
   const logStream = fs.createWriteStream(runLogFile, { flags: 'a', encoding: 'utf8' });
@@ -1103,6 +1274,8 @@ export async function runCodexStreaming(codexBin, args, {
       windowsVerbatimArguments: spec.isWinCmd,
     });
     let lastEventAt = startedAt;
+    let lastEventMethod = 'init';
+    let lastItemType = '';
     let firstTokenSeen = false;
     let settled = false;
     let timedOut = false;
@@ -1123,12 +1296,16 @@ export async function runCodexStreaming(codexBin, args, {
       settled = true;
       clearInterval(watchdog);
       logStream.end();
-      const dur = nowFn() - startedAt;
+      const finishedAt = nowFn();
+      const dur = finishedAt - startedAt;
+      const silenceMs = Math.max(0, finishedAt - lastEventAt);
       const toolDurationMs = mergeIntervalsMs(toolIntervals);
       const llmDurationMs = toolDurationMs > 0 && toolDurationMs < dur ? Math.max(1, dur - toolDurationMs) : dur;
       resolve({
         exit_code: timedOut ? 124 : stalled ? 126 : (code ?? 1),
         channel,
+        diagnostics: commands.diagnostics(toolStarts, toolIntervals, finishedAt, lastEventAt,
+          timedOut ? 'EXEC_TIMEOUT' : stalled ? 'EXEC_STALLED' : code !== 0 ? 'EXEC_FAILED' : 'COMPLETED'),
         timed_out: timedOut,
         stalled,
         session_id: sessionId,
@@ -1137,6 +1314,11 @@ export async function runCodexStreaming(codexBin, args, {
         has_file_change: hasFileChange,
         duration_ms: dur,
         tool_calls: toolCalls,
+        last_event_method: lastEventMethod,
+        last_item_type: lastItemType,
+        silence_ms: silenceMs,
+        first_token_seen: firstTokenSeen,
+        stall_timeout_sec: stallTimeoutSec,
         telemetry: measureTelemetry(usage, requests, llmDurationMs, dur),
       });
     };
@@ -1182,17 +1364,23 @@ export async function runCodexStreaming(codexBin, args, {
             onRateLimit?.();
           }
         }
-        if (isProgress) lastEventAt = nowFn();
+        if (isProgress) {
+          lastEventAt = nowFn();
+          lastEventMethod = eventType;
+          lastItemType = ev.item?.type ? String(ev.item.type) : '';
+        }
         if (ev.type === 'thread.started' && ev.thread_id) sessionId = ev.thread_id;
         if (ev.type === 'turn.started') requests++;
         if (ev.type === 'turn.completed' && ev.usage) { firstTokenSeen = true; addUsage(usage, ev.usage); }
         if (ev.type === 'item.started' && TOOL_ITEM_TYPES.has(ev.item?.type)) {
+          commands.started(ev.item.type);
           toolStarts.set(ev.item.id ?? ev.item.type, lastEventAt);
         }
         if (ev.type === 'item.completed' && ev.item) {
           firstTokenSeen = true;
           if (TOOL_ITEM_TYPES.has(ev.item.type)) {
             toolCalls++;
+            commands.completed(ev.item);
             if (ev.item.type === 'file_change') hasFileChange = true;
             const key = ev.item.id ?? ev.item.type;
             const toolStart = toolStarts.get(key);

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  MAX_TASK_ATTEMPTS,
   acquireKernelLock,
   normalizeDirKey,
   parseJudgeEvidenceText,
@@ -43,17 +44,21 @@ import {
   findCodexBinary,
   findPathExecutable,
   findRipgrepBinary,
+  formatToolchainHint,
   hasRipgrepInstalled,
   loadCatalogModelSlugs,
   loadMagpieAgentPresets,
   probeMagpieCodex,
+  probeToolchain,
   normalizeAgentIdentity,
   resolveAgentPreset,
   resolveEffectiveWorkerConfig,
+  resolveModelCatalogPath,
   resolveWorkerTimeoutSec,
   buildScopePrefetchContext,
 } from './worker-runtime.mjs';
 import { executeWorkerPool, planWorkerBatches, runPipelineCore, validateWorkerPlans } from './dag-scheduler.mjs';
+import { emitHarnessReport } from './harness-report.mjs';
 
 const { CONTROL_ROOT, LOGS_DIR, TELEMETRY_LOG_PATH } = getHarnessPaths();
 const MAX_SAME_ATTEMPT_IMPL_FIX = 2;
@@ -94,14 +99,23 @@ function resolveHandoffTask(flags, { optional = false, role = 'exec' } = {}) {
   return res.task;
 }
 
-function parseOptionalTimeoutFlag(raw) {
+function parseOptionalTimeoutFlag(raw, name = 'timeout') {
   if (raw === undefined) return undefined;
   const text = String(raw).trim();
   const n = Number(text);
-  if (!text || !Number.isFinite(n) || n < 0) {
-    failCli('INVALID_TIMEOUT', `无效的 --timeout 参数 (${raw})，必须为非负数字（秒）。`, {}, 2);
+  if (raw === true || !text || !Number.isFinite(n) || n < 0) {
+    failCli('INVALID_TIMEOUT', `无效的 --${name} 参数 (${raw})，必须为非负数字（秒）。`, {}, 2);
   }
   return n;
+}
+
+function watchdogOptions(flags) {
+  const turbo = Boolean(flags.turbo);
+  return {
+    turbo,
+    stallTimeoutSec: parseOptionalTimeoutFlag(flags['stall-timeout'], 'stall-timeout'),
+    ttftTimeoutSec: parseOptionalTimeoutFlag(flags['ttft-timeout'], 'ttft-timeout') ?? (turbo ? 45 : 60),
+  };
 }
 
 function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAttempt, codexHome, cfgTable, opts, actionName, tag }) {
@@ -140,6 +154,10 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
   const pipelineHint = !opts.rawSpec && opts.pipelineMode && wCfg.logicalSandbox !== 'read-only'
     ? '[流水线切片模式: 仅执行本切片 Scope 的最小定向检查（如单文件语法检查或受影响单包测试），禁止在单切片内运行全仓构建与全量 E2E 测试；全仓验证由汇总后 run-verify.mjs 统一执行]\n'
     : '';
+  const toolchainHint = !opts.rawSpec && wCfg.logicalSandbox !== 'read-only'
+    ? (opts.toolchainHint ?? formatToolchainHint(probeToolchain({ workDir })))
+    : '';
+  const toolchainHintBlock = toolchainHint ? `${toolchainHint}\n` : '';
   const reviewMode = actionName === 'judge' && agentPreset?.name === 'code-reviewer'
     ? (opts.fastJudge ? '[本次评审模式：L1 快审]' : '[本次评审模式：L2 深度评审]')
     : '';
@@ -148,9 +166,13 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
   const scopePrefetch = prefetch && !opts.deferPrefetch && scopeEntries.length > 0
     ? buildScopePrefetchContext(workDir, scopeEntries, { specText: specContent })
     : '';
+  if (opts.coarsePlanText && String(opts.coarsePlanText).length > 12000) {
+    failCli('COARSE_PLAN_TOO_LARGE', 'Gemini 一级粗拆文件超过 12000 字符，请先压缩粗拆内容后再派发。', { size: String(opts.coarsePlanText).length }, 2);
+  }
+  const coarsePlanHint = opts.coarsePlanText ? `\n[Gemini 一级粗拆]\n${String(opts.coarsePlanText)}\n[/Gemini 一级粗拆]` : '';
   const promptInput = opts.rawSpec
-    ? specContent
-    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${gitHint}${windowsHint}${rgHint}${pipelineHint}\n${specContent}${scopePrefetch ? `\n\n${scopePrefetch}` : ''}`;
+    ? `${specContent}${coarsePlanHint}`
+    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${gitHint}${windowsHint}${rgHint}${toolchainHintBlock}${pipelineHint}\n${specContent}${coarsePlanHint}${scopePrefetch ? `\n\n${scopePrefetch}` : ''}`;
 
   return {
     id: label,
@@ -229,6 +251,7 @@ function cmdProbe(flags) {
 function cmdAgents(flags) {
   const magpie = probeMagpieCodex({ noCache: Boolean(flags['no-probe-cache']) });
   const codexHome = magpie.codex_home;
+  const catalogPath = resolveModelCatalogPath(codexHome);
   const catalogSlugs = loadCatalogModelSlugs(codexHome);
   if (flags.fix) {
     const libModels = readMagpieLibrarySubagentModels(resolveMagpieLibraryJsonPath({ codexHome }));
@@ -243,6 +266,7 @@ function cmdAgents(flags) {
   succeed({
     action: 'agents',
     codex_home: codexHome,
+    catalog_path: catalogPath,
     catalog_found: catalogSlugs.size > 0,
     total: presets.length,
     ok_count: presets.filter((p) => p.healthy && p.model_source === 'toml').length,
@@ -349,11 +373,18 @@ async function executeAction(actionName, flags, boundTask = null) {
     if (!isExistingFile(specFile)) failCli('SPEC_FILE_NOT_FOUND', `Spec 文件不存在: ${specFile}`, {}, 2);
     return readUtf8(specFile);
   });
+  const coarsePlanFile = String(flags['coarse-plan'] || '').trim();
+  const coarsePlanText = coarsePlanFile
+    ? (isExistingFile(path.resolve(coarsePlanFile))
+      ? readUtf8(path.resolve(coarsePlanFile))
+      : failCli('COARSE_PLAN_NOT_FOUND', `Gemini 一级粗拆文件不存在: ${coarsePlanFile}`, {}, 2))
+    : '';
 
   const tag = actionName === 'judge' ? 'j' : actionName === 'research' ? 'r' : 'w';
   const baseName = task && actionName !== 'judge' ? task.task_id : `${task?.task_id || actionName}-${formatCompactTimestamp()}-${process.pid}`;
   const writable = !['judge', 'research'].includes(actionName);
   const nextAttempt = task ? task.attempt + (writable ? 1 : 0) : 1;
+  const watchdog = watchdogOptions(flags);
   const opts = {
     agent: flags.agent || '',
     model: typeof flags.model === 'string' ? flags.model.trim() : '',
@@ -369,6 +400,8 @@ async function executeAction(actionName, flags, boundTask = null) {
     fastJudge: Boolean(flags.fast || flags.turbo),
     pipelineMode: Boolean(flags['pipeline-mode']),
     timeoutSec: parseOptionalTimeoutFlag(flags.timeout),
+    toolchainHint: !flags['raw-spec'] && writable ? formatToolchainHint(probeToolchain({ workDir })) : '',
+    coarsePlanText,
   };
 
   const workers = parsedSpecs.map((item, idx) => buildWorkerPlanItem({
@@ -407,6 +440,16 @@ async function executeAction(actionName, flags, boundTask = null) {
     };
   }
 
+  emitHarnessReport({
+    phase: actionName === 'research' ? '二级拆解开始' : 'Codex 执行开始',
+    progress: actionName === 'research' ? 'Codex 已接收 Gemini 的一级粗拆输入，开始核对文件、符号和切片边界。' : `Codex 开始执行 ${workers.length} 个已确定范围的切片。`,
+    resultAndReason: `当前执行角色为 ${workers.map((worker) => worker.agent_preset?.name || 'default').join('、')}，执行入口为 Codex。`,
+    handling: actionName === 'research' ? '生成二级切片所需的文件和行号锚点。' : '按既定 Scope 派发 Worker，并保留验证和评审证据。',
+    taskId: task?.task_id,
+    attempt: nextAttempt,
+      workspace: workDir,
+  });
+
   const codexBin = findCodexBinary({ explicitBin: flags['codex-bin'] || '', noCache: Boolean(flags['no-probe-cache']) });
   const startedAt = Date.now();
   if (task && !flags['no-state'] && workers.some((worker) => worker.logical_sandbox !== 'read-only')) {
@@ -421,8 +464,7 @@ async function executeAction(actionName, flags, boundTask = null) {
     codexBin,
     codexHome,
     timeoutSec: parseOptionalTimeoutFlag(flags.timeout),
-    stallTimeoutSec: Number(flags['stall-timeout']) || (flags.turbo ? 75 : 120),
-    ttftTimeoutSec: Number(flags['ttft-timeout']) || (flags.turbo ? 45 : 60),
+    ...watchdog,
     quiet: Boolean(flags.quiet),
     actionName,
   });
@@ -445,6 +487,16 @@ async function executeAction(actionName, flags, boundTask = null) {
     failed_workers: failed.length,
     results: poolOut.results,
   };
+  emitHarnessReport({
+    phase: `${actionName} 完成`,
+    severity: failed.length ? 'error' : 'info',
+    progress: `${actionName} 已结束，完成 ${poolOut.results.length - failed.length}/${poolOut.results.length} 个执行单元。`,
+    resultAndReason: failed.length ? `存在 ${failed.length} 个失败单元，原因已记录在对应摘要和运行日志中。` : '所有执行单元均返回成功退出码。',
+    handling: failed.length ? '保留工作区和证据，交由流水线决定重试、修复或阻塞。' : '进入后续验证或评审阶段。',
+    taskId: task?.task_id,
+    attempt: nextAttempt,
+    workspace: workDir,
+  });
   return { ...payload, ok: failed.length === 0, exit_code: failed[0]?.exit_code || 0 };
 }
 
@@ -476,8 +528,30 @@ async function runJudge(task, flags) {
   }
 }
 
+async function rejectPreflight(task, code, message, details) {
+  let phase = task.phase;
+  if (phase === 'EXEC' || phase === 'READY_FOR_ACCEPT') {
+    if (['MISSING_TOOLCHAIN', 'NO_VERIFY_PLAN'].includes(code)) phase = 'BLOCKED';
+    else if (code === 'VERIFY_EVIDENCE_MISSING') phase = 'EXEC';
+    else phase = task.attempt >= MAX_TASK_ATTEMPTS ? 'BLOCKED' : 'FIX_REQUIRED';
+  }
+  try {
+    await updateTaskStatus({
+      task: task.task_id, phase, attempt: task.attempt,
+      'expected-token': task.execution_token, 'expected-phase': task.phase,
+    });
+  } catch (error) {
+    if (error.workflowCode !== 'STALE_TASK_ATTEMPT') throw error;
+    return { ok: false, code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
+  }
+  return { ok: false, exit_code: 2, code, message, preflight_phase: phase, ...details };
+}
+
 async function runLockedJudge(task, flags, request, before, lock) {
   const judgeState = readJsonSafe(task.state_path, null);
+  if (!judgeState || judgeState.execution_token !== task.execution_token || judgeState.phase !== task.phase) {
+    return { ok: false, code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
+  }
   const sameAttemptImplFixCount = judgeState && judgeState.same_attempt_impl_fix_token === task.execution_token
     ? (Number(judgeState.same_attempt_impl_fix_count) || 0) : 0;
   if (sameAttemptImplFixCount >= MAX_SAME_ATTEMPT_IMPL_FIX) {
@@ -491,12 +565,27 @@ async function runLockedJudge(task, flags, request, before, lock) {
   }
   const report = task.judge_report_path;
   const pack = buildReviewPack({ task });
+  if (pack.workspace_revision !== before.workspace_revision) {
+    return { ok: false, code: 'JUDGE_REVISION_DRIFT', exit_code: 2 };
+  }
+  if (pack.scope_violations.length) {
+    return rejectPreflight(task, 'SCOPE_DRIFT_BEFORE_JUDGE',
+      '裁判前检测到 Scope 越界，请核对文件并通过 handoff.mjs scope-add 登记允许的变更。',
+      { scope_violations: pack.scope_violations, review_pack_path: pack.review_pack_path });
+  }
+  if (!pack.verification.valid) {
+    const code = pack.verification.status === 'failed' ? 'VERIFY_FAILED' : 'VERIFY_EVIDENCE_MISSING';
+    return rejectPreflight(task, code, pack.verification.reason + '，请重新执行 run-verify.mjs。', {
+      verify_status: pack.verification.status, verify_reason: pack.verification.reason,
+      review_pack_path: pack.review_pack_path,
+    });
+  }
   request.reviewContext = [
     readUtf8(pack.review_pack_path),
     '独立评审以上实际变更与验证证据。输出独立裁判结论（PASS、IMPL_FIX、ARCH_MISMATCH 或 EVIDENCE_ONLY），',
     '并分别按 5 分制输出需求贴合与 Scope 纯净度、边界与异常完备性、架构契约一致性、可运行证据完整度，每项格式为 名称: N/5。',
     !pack.diff_complete
-      ? '[评审包差异不完整] 必须定向核对省略的变更，禁止全仓扫描或读取敏感路径。无法核实的差异须列为证据缺口，不得判定 PASS。'
+      ? `[评审包差异不完整] 必须定向核对省略的变更（可结合任务基线${pack.baseline_path ? ` ${pack.baseline_path}` : ''} 或 git diff 补查），禁止全仓扫描或读取敏感路径。无法核实的差异须列为证据缺口，不得判定 PASS。`
       : (flags.fast || flags.turbo || flags['only-failed-dimensions'])
       ? '[终端只读裁剪: 本次 Review Pack 已内联 Diff 与 verify 摘要，禁止调用终端命令扫描全仓，直接基于 Review Pack 裁决]'
       : '',
@@ -616,7 +705,7 @@ async function runLockedJudge(task, flags, request, before, lock) {
     return `[裁判角色: ${agentTag} | 规格: ${item.spec_file || ''}]\n${text}\n[/裁判节点]`;
   });
   const passed = summary.passed;
-  const finalReport = [`Workspace-SHA256: ${before.workspace_revision}`, ...reviews,
+  const finalReport = [`Attempt-ID: ${before.task.execution_token}`, `Workspace-SHA256: ${before.workspace_revision}`, ...reviews,
     ...(passed ? [] : [`独立裁判结论: ${summary.decision}`])].join('\n');
   if (!isCompleteJudgeReport(finalReport)) {
     return {
@@ -673,7 +762,14 @@ async function runGate(flags) {
     task = resolveHandoffTask({ task: task.task_id });
   }
   const verify = flags['no-verify'] ? { skipped: true } : await runVerifyChild(task, flags);
-  if (verify.exit_code) return { ok: false, stage: 'verify', verify, exit_code: verify.exit_code };
+  if (verify.exit_code) {
+    const failed = { ok: false, stage: 'verify', verify, exit_code: verify.exit_code };
+    if (!task.execution_token || !['EXEC', 'READY_FOR_ACCEPT'].includes(task.phase)) return failed;
+    const infrastructure = ['MISSING_TOOLCHAIN', 'NO_VERIFY_PLAN'].includes(verify.code);
+    const rejection = await rejectPreflight(task, infrastructure ? verify.code : 'VERIFY_FAILED',
+      verify.message || '门禁验证失败', {});
+    return { ...failed, ...rejection, exit_code: verify.exit_code };
+  }
   let judgeFlags = flags;
   const callerSpecs = parseParallelSpecs(flags);
   const hasExplicitAgentSpec = callerSpecs.some((item) => Boolean(item.agentName));
@@ -729,6 +825,20 @@ async function cmdPipeline(flags) {
   } catch (e) { failCli(e.workflowCode || 'INVALID_MAX_CONCURRENT', e.message, {}, 2); }
   const dag = flags.dag === undefined ? {} : typeof flags.dag === 'string' && readJsonSafe(path.resolve(flags.dag), null);
   if (!dag || typeof dag !== 'object' || Array.isArray(dag)) failCli('INVALID_DAG_FILE', '无法读取有效的 DAG 对象。', {}, 2);
+  const coarsePlanFile = String(flags['coarse-plan'] || dag.coarse_plan_file || '').trim();
+  const coarsePlanText = coarsePlanFile
+    ? (isExistingFile(path.resolve(coarsePlanFile)) ? readUtf8(path.resolve(coarsePlanFile)) : failCli('COARSE_PLAN_NOT_FOUND', `Gemini 一级粗拆文件不存在: ${coarsePlanFile}`, {}, 2))
+    : '';
+  if (!flags['dry-run']) {
+    emitHarnessReport({
+      phase: '一级粗拆交接',
+      progress: coarsePlanText ? 'Codex 已收到 Gemini 的一级粗拆文件。' : 'Codex 未收到 Gemini 的独立粗拆文件，改用当前 Plan 和明确 Scope 继续细化。',
+      resultAndReason: coarsePlanText ? '粗拆内容已注入二级 Worker 上下文。' : '当前入口没有提供 coarse_plan_file，因此没有额外粗拆上下文。',
+      handling: coarsePlanText ? '按粗拆边界生成二级 DAG 并执行。' : '继续依据现有规格生成二级 DAG，并在回报中保留输入缺失记录。',
+      taskId: task?.task_id,
+      workspace: task?.workspace,
+    });
+  }
   const tier = String(flags.tier || dag.tier || 'L1').toUpperCase();
   const judgeTier = flags['judge-tier'] ?? dag.judge_tier ?? (tier === 'L1' ? 'fast' : 'full');
   const rounds = flags['max-fix-rounds'] ?? dag.max_fix_rounds ?? 2;
@@ -740,7 +850,11 @@ async function cmdPipeline(flags) {
   }
   const codexBin = flags['dry-run'] ? null : findCodexBinary({ explicitBin: flags['codex-bin'] || '', noCache: Boolean(flags['no-probe-cache']) });
 
+  const toolchain = probeToolchain({ workDir: task.workspace });
+  const toolchainHint = formatToolchainHint(toolchain);
   const out = await runPipelineCore({
+    toolchain,
+    watchdog: watchdogOptions(flags),
     task,
     dag,
     tier,
@@ -755,6 +869,9 @@ async function cmdPipeline(flags) {
       task: current.task_id, channel: flags.channel, 'codex-bin': flags['codex-bin'],
       ...pipelineReviewers(current, judgeTier, flags['judge-agent']),
       fast: judgeTier === 'fast',
+      turbo: flags.turbo,
+      'stall-timeout': flags['stall-timeout'],
+      'ttft-timeout': flags['ttft-timeout'],
       ...(flags.timeout !== undefined ? { timeout: flags.timeout } : {}),
       ...(flags['only-failed-dimensions'] === undefined && Number(current.attempt) >= 2
         ? { 'only-failed-dimensions': true, 'auto-only-failed': true }
@@ -781,8 +898,10 @@ async function cmdPipeline(flags) {
         sandbox: 'workspace-write',
         ephemeral: resolveEphemeralFlag(flags),
         pipelineMode: true,
+        toolchainHint,
         deferPrefetch: !flags['dry-run'],
         timeoutSec: flags.timeout,
+        coarsePlanText,
       },
       actionName: 'parallel',
       tag: label.toLowerCase(),
@@ -796,7 +915,41 @@ async function cmdPipeline(flags) {
 async function main() {
   const { command, flags } = parseCliArgsLib(process.argv, { booleanFlags: BOOLEAN_FLAGS, arrayFlags: ARRAY_FLAGS, subcommands: SUBCOMMANDS, defaultCommand: 'run' });
   if (flags['dry-run']) flags['no-probe-cache'] = true;
-  if (command === 'help' || flags.help) return succeed({ action: 'help', commands: [...SUBCOMMANDS] });
+  if (command === 'help' || flags.help) return succeed({
+    action: 'help', commands: [...SUBCOMMANDS],
+    usage: 'node scripts/codex-worker.mjs <command> [flags]',
+    options: {
+      '--task <id> | --dir <path>': '通过编号或工作区定位活动任务',
+      '--work-dir <path>': '独立执行目录，使用 --spec-file 或 --specs 提供规格',
+      '--spec-file <path> | --specs <a,b>': '单个或多个规格，可使用角色名前缀',
+      '--agent <name>': '指定默认执行角色',
+      '--channel auto|app-server|exec': '选择执行通道',
+      '--timeout <sec>': '单次执行总时限，0 关闭',
+      '--stall-timeout <sec>': '首次输出后的静默时限，0 关闭',
+      '--ttft-timeout <sec>': '首次输出前的静默时限，0 关闭',
+      '--no-auto-preset': '关闭 research 默认角色',
+      '--raw-spec': '使用原始规格，关闭自动预设和源码预取',
+      '--coarse-plan <file>': '读取 Gemini 生成的一级粗拆结果并注入二级切片 Worker',
+    },
+    examples: [
+      'node scripts/codex-worker.mjs research --work-dir . --spec-file plan.md --dry-run',
+      'node scripts/codex-worker.mjs pipeline --task <id> --dag dag.json --dry-run',
+    ],
+  });
+  if (flags.workspace !== undefined) failCli('UNKNOWN_FLAG', '请用 --dir 定位活动任务，独立执行请用 --work-dir。', {}, 2);
+  for (const key of ['task', 'dir', 'work-dir', 'spec-file', 'specs', 'agent', 'channel', 'dag', 'coarse-plan']) {
+    if (flags[key] !== undefined && (typeof flags[key] !== 'string' || !flags[key].trim())) {
+      failCli('MISSING_FLAG_VALUE', '请为 --' + key + ' 提供非空参数值。', {}, 2);
+    }
+  }
+  if (!Array.isArray(flags.spec) || flags.spec.some(value => !value.trim())) {
+    failCli('MISSING_FLAG_VALUE', '请为 --spec 提供规格文件路径。', {}, 2);
+  }
+  for (const dir of [flags.dir, flags['work-dir']]) {
+    if (dir && !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+      failCli('DIR_NOT_FOUND', '工作目录不存在或不是目录 ' + dir, {}, 2);
+    }
+  }
   if (command === 'probe') return cmdProbe(flags);
   if (command === 'agents') return cmdAgents(flags);
   if (command === 'stats') return cmdStats(flags);

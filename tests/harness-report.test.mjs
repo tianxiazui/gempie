@@ -1,0 +1,82 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { test } from 'node:test';
+
+test('Codex 回报桥写入三段式消息并由 Gemini Hook 注入', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gempie-report-'));
+  try {
+    const env = { ...process.env, GEMPIE_HOME: root, CI: 'true', NO_COLOR: '1', PAGER: 'cat' };
+    const script = path.resolve('scripts/harness-report.mjs');
+    const hook = path.resolve('assets/hooks/codex-report-inbox.js');
+    const command = `import { emitHarnessReport } from ${JSON.stringify(pathToFileURL(script).href)}; const r=emitHarnessReport({phase:'细拆完成',progress:'Codex 已生成二级切片',resultAndReason:'DAG 校验通过，结果与原因合并',handling:'开始执行 Worker',workspace:${JSON.stringify(root)}}); if(!r.written) process.exit(1);`;
+    execFileSync(process.execPath, ['--input-type=module', '-e', command], { env, stdio: 'pipe' });
+    const output = execFileSync(process.execPath, [hook], {
+      env,
+      input: JSON.stringify({ conversationId: 'report-test', lastUserInput: '/harness-auto 继续执行', cwd: root }),
+      encoding: 'utf8',
+    });
+    const parsed = JSON.parse(output);
+    const message = parsed.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(message, /进展：Codex 已生成二级切片/);
+    assert.match(message, /结果与原因：DAG 校验通过，结果与原因合并/);
+    assert.match(message, /处理结果：开始执行 Worker/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Gemini 回报 Hook 仅在显式技能会话读取，并拒绝负游标', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gempie-report-filter-'));
+  try {
+    const env = { ...process.env, GEMPIE_HOME: root, CI: 'true', NO_COLOR: '1', PAGER: 'cat' };
+    const script = path.resolve('scripts/harness-report.mjs');
+    const hook = path.resolve('assets/hooks/codex-report-inbox.js');
+    const command = `import { emitHarnessReport } from ${JSON.stringify(pathToFileURL(script).href)}; emitHarnessReport({phase:'阶段',progress:'进展',resultAndReason:'结果与原因',handling:'处理',workspace:${JSON.stringify(root)}});`;
+    execFileSync(process.execPath, ['--input-type=module', '-e', command], { env, stdio: 'pipe' });
+    const plain = JSON.parse(execFileSync(process.execPath, [hook], {
+      env, input: JSON.stringify({ conversationId: 'plain', lastUserInput: '普通对话' }), encoding: 'utf8',
+    }));
+    assert.deepEqual(plain, { injectSteps: [] });
+    fs.mkdirSync(path.join(root, 'runtime', 'reports', 'live'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'runtime', 'reports', 'live', 'gemini-cursor.json'), JSON.stringify({ filtered: -4 }));
+    const filtered = JSON.parse(execFileSync(process.execPath, [hook], {
+      env, input: JSON.stringify({ conversationId: 'filtered', lastUserInput: '/harness-auto 继续', cwd: root }), encoding: 'utf8',
+    }));
+    assert.match(filtered.injectSteps[0].systemMessage.systemMessage, /进展：进展/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Gemini Hook 按工作区过滤回报，并回收过期锁', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gempie-report-workspace-'));
+  const workspaceA = path.join(root, 'workspace-a');
+  const workspaceB = path.join(root, 'workspace-b');
+  try {
+    const env = { ...process.env, GEMPIE_HOME: root, CI: 'true', NO_COLOR: '1', PAGER: 'cat' };
+    const script = path.resolve('scripts/harness-report.mjs');
+    const hook = path.resolve('assets/hooks/codex-report-inbox.js');
+    const command = `import { emitHarnessReport } from ${JSON.stringify(pathToFileURL(script).href)}; emitHarnessReport({phase:'A',progress:'工作区 A',resultAndReason:'原因 A',handling:'处理 A',workspace:${JSON.stringify(workspaceA)}}); emitHarnessReport({phase:'B',progress:'工作区 B',resultAndReason:'原因 B',handling:'处理 B',workspace:${JSON.stringify(workspaceB)}});`;
+    execFileSync(process.execPath, ['--input-type=module', '-e', command], { env, stdio: 'pipe' });
+    const live = path.join(root, 'runtime', 'reports', 'live');
+    const lock = path.join(live, 'codex-events.jsonl.lock');
+    fs.mkdirSync(lock);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(lock, old, old);
+    const output = JSON.parse(execFileSync(process.execPath, [hook], {
+      env,
+      input: JSON.stringify({ conversationId: 'workspace-a', lastUserInput: '/harness-auto 继续', cwd: workspaceA }),
+      encoding: 'utf8',
+    }));
+    const message = output.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(message, /工作区 A/);
+    assert.doesNotMatch(message, /工作区 B/);
+    assert.equal(fs.existsSync(lock), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

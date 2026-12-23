@@ -8,13 +8,42 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { KIT_ROOT, createMockAppServerCodexBin, createMockCodexBin, makeTempDir, rmTempDir, runNode, startLocalWsRpcServer, writeFile } from './helpers/fixture.mjs';
 import { runPreJudgeChecksAsync } from '../scripts/pre-judge-check.mjs';
-import { acquireAppServerEndpoint, buildCodexArgs, buildChildEnvWithManagedBin, buildScopePrefetchContext, collectCodexDisableArgs, collectSlimCodexArgs, ensureSlimCodexConfig, resolveNativeCodexClient, resolveWorkerTimeoutSec, runAppServerWorker, runCodexStreaming, selectExecutionChannel, shutdownActiveAppServers } from '../scripts/worker-runtime.mjs';
-import { commitHardlinkOverlay, createHardlinkOverlay, executeWorkerPool } from '../scripts/dag-scheduler.mjs';
+import {
+  acquireAppServerEndpoint,
+  buildCodexArgs,
+  buildChildEnvWithManagedBin,
+  buildScopePrefetchContext,
+  collectCodexDisableArgs,
+  collectSlimCodexArgs,
+  ensureSlimCodexConfig,
+  formatToolchainHint,
+  loadCatalogModelSlugs,
+  probeToolchain,
+  resolveModelCatalogPath,
+  resolveNativeCodexClient,
+  resolveWorkerStallTimeoutSec,
+  resolveWorkerTimeoutSec,
+  runAppServerWorker,
+  runCodexStreaming,
+  selectExecutionChannel,
+  shutdownActiveAppServers,
+} from '../scripts/worker-runtime.mjs';
+import { captureScopeDigestSnapshot, commitHardlinkOverlay, createHardlinkOverlay, executeWorkerPool, hasScopeSnapshotChanged } from '../scripts/dag-scheduler.mjs';
 import { MAX_JUDGE_CALLS, judgeBudgetId, extractJudgeBlockers, resolveConcurrencyConfig, resolveKernelLockEndpoint, splitJudgeReviewerSections } from '../scripts/harness-lib.mjs';
 
 const execFileAsync = promisify(execFile);
 const WORKER = path.join(KIT_ROOT, 'scripts', 'codex-worker.mjs');
 const HANDOFF = path.join(KIT_ROOT, 'scripts', 'handoff.mjs');
+
+function isolateWorkerRuntime(context, root) {
+  const previousHome = process.env.GEMPIE_HOME;
+  process.env.GEMPIE_HOME = path.join(root, 'control');
+  context.after(() => {
+    if (previousHome === undefined) delete process.env.GEMPIE_HOME;
+    else process.env.GEMPIE_HOME = previousHome;
+    rmTempDir(root);
+  });
+}
 
 test('禁止配置与请求 http 通道，resolveConcurrencyConfig 与 selectExecutionChannel 严格报错', (context) => {
   const root = makeTempDir('mhk-no-http-');
@@ -579,18 +608,22 @@ test('buildChildEnvWithManagedBin 自动注入 GOCACHE，runCodexStreaming 区�
     emit({ type: 'turn.started' });
     emit({ type: 'item.started', item: { id: 't1', type: 'command_execution' } });
     emit({ type: 'item.started', item: { id: 't2', type: 'command_execution' } });
-    emit({ type: 'item.completed', item: { id: 't1', type: 'command_execution' } });
-    emit({ type: 'item.completed', item: { id: 't2', type: 'command_execution' } });
+    emit({ type: 'item.completed', item: { id: 't1', type: 'command_execution', command: 'go test ./...', exit_code: 0 } });
+    emit({ type: 'item.completed', item: { id: 't2', type: 'command_execution', command: 'Get-Content app.js' } });
     emit({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 100 } });
     emit({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } });
   `);
   const appRes = await runCodexStreaming(mockBin, [], {
-    cwd: root, input: 'hi', runLogFile: path.join(root, 'stream-app.log'), quiet: true, channel: 'app-server',
+    cwd: root, input: '<<<FILE_START path="app.js" status="existing">>>', runLogFile: path.join(root, 'stream-app.log'), quiet: true, channel: 'app-server',
     timeoutSec: 0, stallTimeoutSec: 0, ttftTimeoutSec: 0, nowFn: () => ticks[Math.min(tickIdx++, ticks.length - 1)],
   });
   assert.equal(appRes.exit_code, 0);
   assert.equal(appRes.channel, 'app-server');
   assert.equal(appRes.duration_ms, 440);
+  assert.equal(appRes.diagnostics.tool_duration_ms, 240);
+  assert.equal(appRes.diagnostics.verification_commands, 1);
+  assert.equal(appRes.diagnostics.full_reads_after_test, 1);
+  assert.equal(appRes.diagnostics.duplicate_full_reads, 1);
   assert.equal(appRes.telemetry.rate_duration_ms, 200);
   assert.equal(appRes.telemetry.output_tokens_per_sec, 500);
   const execRes = await runCodexStreaming(mockBin, [], {
@@ -642,7 +675,7 @@ test('exec 通道的无效 stderr 不刷新停滞时钟，且 watchdog 使用注
 
 test('Slim Codex 配置实际转为 app-server/exec 的配置覆盖参数并传递 CODEX_HOME', async (context) => {
   const root = makeTempDir('mhk-slim-config-');
-  context.after(() => rmTempDir(root));
+  isolateWorkerRuntime(context, root);
   const codexHome = path.join(root, 'codex');
   writeFile(path.join(codexHome, 'config.toml'), 'model_catalog_json = "catalog.json"\n[model_providers.magpie]\nbase_url = "http://127.0.0.1:1234/v1"\n');
   const slimPath = ensureSlimCodexConfig(codexHome);
@@ -722,8 +755,19 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   }) + '\n');
 
   const env = { GEMPIE_HOME: controlDir, CODEX_HOME: codexHome, CODEX_BIN: codexBin };
+  const writeValidVerify = (taskId) => {
+    const inspect = JSON.parse(runNode(HANDOFF, ['inspect', '--task', taskId], { env }).stdout);
+    writeFile(inspect.task.verify_log_path, [
+      `Attempt-ID: ${inspect.task.execution_token}`,
+      `Workspace-SHA256: ${inspect.workspace_revision}`,
+      '[VerifyGate] Contract: test',
+      '--- [Test] node --test ---',
+      'ExitCode: 0',
+    ].join('\n'));
+  };
   const initRes = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '测试默认裁判', '--scope', 'a.js'], { env }).stdout);
   runNode(HANDOFF, ['status', '--task', initRes.task_id, '--phase', 'EXEC'], { env });
+  writeValidVerify(initRes.task_id);
   const { stdout: gateStdout } = await execFileAsync(
     process.execPath,
     [WORKER, 'gate', '--task', initRes.task_id, '--spec-file', spec, '--no-verify', '--channel', 'app-server'],
@@ -737,7 +781,8 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
 
   const mixedInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '混合裁判路由', '--scope', 'a.js,view.tsx'], { env }).stdout);
   runNode(HANDOFF, ['status', '--task', mixedInit.task_id, '--phase', 'EXEC'], { env });
-  const spec2 = path.join(ws, 'spec2.md');
+  writeValidVerify(mixedInit.task_id);
+  const spec2 = path.join(root, 'spec2.md');
   writeFile(spec2, '## Scope\n- `view.tsx`\n');
   const { stdout: mixedOut } = await execFileAsync(
     process.execPath,
@@ -803,7 +848,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   assert.match(capturedInputs[0], /BLOCKER_S2/);
   assert.match(capturedInputs[0], /\[终端只读裁剪/);
 
-  const spec3 = path.join(ws, 'spec3.md');
+  const spec3 = path.join(root, 'spec3.md');
   writeFile(spec3, '## Scope\n- `a.js`\n');
   const { stdout: zeroMatchOut } = await execFileAsync(
     process.execPath,
@@ -814,6 +859,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
 
   const noReportInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '首次缺项不落盘', '--scope', 'a.js'], { env }).stdout);
   const noReportState = runNode(HANDOFF, ['status', '--task', noReportInit.task_id, '--phase', 'EXEC'], { env });
+  writeValidVerify(noReportInit.task_id);
   const firstJudgePath = JSON.parse(noReportState.stdout).judge_report_path;
   replyMode = 'bad';
   const { stdout: badFirstOut } = await execFileAsync(
@@ -850,6 +896,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
 
   const fallbackInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '残缺当前报告回退历史', '--scope', 'a.js'], { env }).stdout);
   const fallbackState = JSON.parse(runNode(HANDOFF, ['status', '--task', fallbackInit.task_id, '--phase', 'EXEC'], { env }).stdout);
+  writeValidVerify(fallbackInit.task_id);
   writeFile(path.join(controlDir, 'runtime', 'logs', `${fallbackInit.task_id}-attempt-0-complete-judge.md`), [
     `Workspace-SHA256: ${'b'.repeat(64)}`,
     `[裁判角色: default | 规格: ${spec}]`,
@@ -887,6 +934,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
 
   const ambigInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '歧义无标记历史', '--scope', 'a.js'], { env }).stdout);
   runNode(HANDOFF, ['status', '--task', ambigInit.task_id, '--phase', 'EXEC'], { env });
+  writeValidVerify(ambigInit.task_id);
   writeFile(path.join(controlDir, 'runtime', 'logs', `${ambigInit.task_id}-attempt-0-untagged-judge.md`), [
     '独立裁判结论: IMPL_FIX',
     '需求贴合与 Scope 纯净度: 3/5',
@@ -902,6 +950,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   ).catch((e) => e);
   const dupExactInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '重复精确裁判历史', '--scope', 'a.js'], { env }).stdout);
   const dupExactState = JSON.parse(runNode(HANDOFF, ['status', '--task', dupExactInit.task_id, '--phase', 'EXEC'], { env }).stdout);
+  writeValidVerify(dupExactInit.task_id);
   writeFile(dupExactState.judge_report_path, [
     `Workspace-SHA256: ${'c'.repeat(64)}`,
     `[裁判角色: default | 规格: ${spec}]`,
@@ -930,6 +979,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
 
   const exactPassInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '精确PASS不回退无规格失败', '--scope', 'a.js'], { env }).stdout);
   const exactPassState = JSON.parse(runNode(HANDOFF, ['status', '--task', exactPassInit.task_id, '--phase', 'EXEC'], { env }).stdout);
+  writeValidVerify(exactPassInit.task_id);
   writeFile(exactPassState.judge_report_path, [
     `Workspace-SHA256: ${'d'.repeat(64)}`,
     `[裁判角色: default | 规格: ${spec}]`,
@@ -980,8 +1030,25 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
   ].join('\n'));
   assert.equal(inconsistentTaggedSec.valid, false);
 
+  const bodyMetadataSec = splitJudgeReviewerSections([
+    'Attempt-ID: top-level-attempt',
+    'Workspace-SHA256: top-level-workspace',
+    '[裁判角色: default]',
+    'Attempt-ID: 正文中的引用必须保留',
+    '独立裁判结论: PASS',
+    '需求贴合与 Scope 纯净度: 5/5',
+    '边界与异常完备性: 5/5',
+    '架构契约一致性: 5/5',
+    '可运行证据完整度: 5/5',
+    '[/裁判节点]',
+    '独立裁判结论: PASS',
+  ].join('\n'));
+  assert.equal(bodyMetadataSec.valid, true);
+  assert.match(bodyMetadataSec.sections[0].body, /正文中的引用必须保留/);
+
   const mixedRoleInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '混合大小写与首尾空白角色增量复审', '--scope', 'a.js'], { env }).stdout);
   const mixedRoleState = JSON.parse(runNode(HANDOFF, ['status', '--task', mixedRoleInit.task_id, '--phase', 'EXEC'], { env }).stdout);
+  writeValidVerify(mixedRoleInit.task_id);
   writeFile(mixedRoleState.judge_report_path, [
     `Workspace-SHA256: ${'e'.repeat(64)}`,
     `[裁判角色: code-reviewer | 规格: ${spec}]`,
@@ -1008,6 +1075,7 @@ test('环境提示仅在非 raw-spec 注入，gate 派发异构裁判并校验�
 
   const archInit = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '非通过标签一致性与冲突拒绝', '--scope', 'a.js'], { env }).stdout);
   const archState = JSON.parse(runNode(HANDOFF, ['status', '--task', archInit.task_id, '--phase', 'EXEC'], { env }).stdout);
+  writeValidVerify(archInit.task_id);
   replyMode = 'arch';
   let archErr = null;
   await execFileAsync(
@@ -1113,7 +1181,18 @@ test('裁判禁读外部 SKILL.md，连续 IMPL_FIX 限制、并发互斥与跨�
   const setPhase = (phase, ...flags) => {
     const result = runNode(HANDOFF, ['status', '--task', task_id, '--phase', phase, ...flags], { env });
     assert.equal(result.status, 0, result.stdout);
-    return readState();
+    const st = readState();
+    if (phase === 'EXEC') {
+      const inspect = JSON.parse(runNode(HANDOFF, ['inspect', '--task', task_id], { env }).stdout);
+      writeFile(inspect.task.verify_log_path, [
+        `Attempt-ID: ${inspect.task.execution_token}`,
+        `Workspace-SHA256: ${inspect.workspace_revision}`,
+        '[VerifyGate] Contract: test',
+        '--- [Test] node --test ---',
+        'ExitCode: 0',
+      ].join('\n'));
+    }
+    return st;
   };
   const gate = async (verdict, exitCode, hits, ...flags) => {
     decision = verdict;
@@ -1245,7 +1324,16 @@ async function createJudgeRace(context, verdict) {
     const result = await execFileAsync(process.execPath, [
       HANDOFF, 'status', '--task', task_id, '--phase', 'EXEC', ...flags,
     ], { env, timeout: 15000 });
-    return JSON.parse(result.stdout);
+    const parsed = JSON.parse(result.stdout);
+    const inspect = JSON.parse(runNode(HANDOFF, ['inspect', '--task', task_id], { env }).stdout);
+    writeFile(parsed.verify_log_path, [
+      `Attempt-ID: ${inspect.task.execution_token}`,
+      `Workspace-SHA256: ${inspect.workspace_revision}`,
+      '[VerifyGate] Contract: test',
+      '--- [Test] node --test ---',
+      'ExitCode: 0',
+    ].join('\n'));
+    return parsed;
   };
   const initial = await status();
   assert.equal(initial.attempt, 1);
@@ -1304,6 +1392,14 @@ test('裁判累计上限覆盖跨轮、显式接力与同名版本接力，损�
   const next = handoff('init', '--dir', ws, '--slug', 'audit-v2', '--scope', 'a.js');
   assert.equal(next.parent_task_id, child.task_id);
   handoff('status', '--task', next.task_id, '--phase', 'EXEC');
+  const nextInspect = handoff('inspect', '--task', next.task_id);
+  writeFile(nextInspect.task.verify_log_path, [
+    `Attempt-ID: ${nextInspect.task.execution_token}`,
+    `Workspace-SHA256: ${nextInspect.workspace_revision}`,
+    '[VerifyGate] Contract: test',
+    '--- [Test] node --test ---',
+    'ExitCode: 0',
+  ].join('\n'));
   assert.equal(JSON.parse(judge(next.task_id).stdout).code, 'JUDGE_BUDGET_EXHAUSTED');
   assert.equal(race.hits(), 1);
   const other = handoff('init', '--dir', ws, '--slug', 'unrelated');
@@ -2067,4 +2163,336 @@ test('pipeline 返工遇到旧角色时显式增量报错，自动复审回退�
   assert.equal(explicit.code, 'NO_MATCHING_FAILED_REVIEWERS');
   assert.equal(reviews.length, 1);
   assert.doesNotMatch(await rerun(), /\[增量复审模式|PIPELINE_FIRST_BLOCKER/);
+});
+
+test('resolveModelCatalogPath 与 loadCatalogModelSlugs 遵循 config.toml model_catalog_json', (context) => {
+  const root = makeTempDir('mhk-catalog-resolve-');
+  const codexHome = path.join(root, '.codex');
+  const extCatalog = path.join(root, 'external-models.json');
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(codexHome, 'magpie-models.json'), JSON.stringify({ models: [{ slug: 'auto/gpt-6.3-astra' }, { slug: 'auto/gpt-6.2-sol' }] }));
+  writeFile(path.join(codexHome, 'config.toml'), 'model_catalog_json = "magpie-models.json"\n');
+  assert.equal(resolveModelCatalogPath(codexHome), path.join(codexHome, 'magpie-models.json'));
+  const slugs = loadCatalogModelSlugs(codexHome);
+  assert.ok(slugs.has('auto/gpt-6.3-astra'));
+  assert.ok(slugs.has('auto/gpt-6.2-sol'));
+
+  writeFile(extCatalog, JSON.stringify([{ id: 'auto/gpt-6.1-terra' }]));
+  writeFile(path.join(codexHome, 'config.toml'), `model_catalog_json = ${JSON.stringify(extCatalog)}\n`);
+  assert.equal(resolveModelCatalogPath(codexHome), extCatalog);
+  assert.deepEqual([...loadCatalogModelSlugs(codexHome)], ['auto/gpt-6.1-terra']);
+
+  fs.unlinkSync(path.join(codexHome, 'config.toml'));
+  assert.equal(resolveModelCatalogPath(codexHome), path.join(codexHome, 'magpie-desktop-models.json'));
+});
+
+test('probeToolchain 与 formatToolchainHint 在 Go 工具链缺失时输出统一提示', (context) => {
+  const root = makeTempDir('mhk-toolchain-');
+  const emptyBin = path.join(root, 'empty-bin');
+  const controlRoot = path.join(root, 'control');
+  context.after(() => rmTempDir(root));
+  fs.mkdirSync(emptyBin, { recursive: true });
+  writeFile(path.join(root, 'go.mod'), 'module example.com/demo\n');
+  const info = probeToolchain({ workDir: root, env: { PATH: emptyBin }, noCache: true, controlRoot });
+  assert.deepEqual(info.missing, ['go', 'gofmt']);
+  const hint = formatToolchainHint(info);
+  assert.match(hint, /\[本机工具链\]/);
+  assert.match(hint, /go: unavailable/);
+  assert.match(hint, /gofmt: unavailable/);
+  assert.match(hint, /禁止跨磁盘搜索缺失的编译器/);
+
+  const okBin = path.join(root, 'go-bin');
+  const ext = process.platform === 'win32' ? '.cmd' : '';
+  writeFile(path.join(okBin, `go${ext}`), '');
+  writeFile(path.join(okBin, `gofmt${ext}`), '');
+  const okInfo = probeToolchain({ workDir: root, env: { PATH: okBin }, noCache: true, controlRoot });
+  assert.deepEqual(okInfo.missing, []);
+  assert.equal(formatToolchainHint(okInfo), '');
+});
+
+test('resolveWorkerStallTimeoutSec 按角色分层且支持 turbo 与显式覆盖', () => {
+  assert.equal(resolveWorkerStallTimeoutSec({ agentName: 'file-searcher' }), 120);
+  assert.equal(resolveWorkerStallTimeoutSec({ agentName: 'fast-coder' }), 120);
+  assert.equal(resolveWorkerStallTimeoutSec({ agentName: 'code-reviewer' }), 150);
+  assert.equal(resolveWorkerStallTimeoutSec({ agentName: 'dev-worker' }), 180);
+  assert.equal(resolveWorkerStallTimeoutSec({ agentName: 'dev-worker', turbo: true }), 75);
+  assert.equal(resolveWorkerStallTimeoutSec({ agentName: 'dev-worker', explicitStallTimeoutSec: 0 }), 0);
+  assert.equal(resolveWorkerStallTimeoutSec({ agentName: 'fast-coder', explicitStallTimeoutSec: 210 }), 210);
+});
+
+test('命令行帮助和参数缺失在派发前返回', () => {
+  const help = JSON.parse(runNode(WORKER, ['--help']).stdout);
+  assert.ok(help.options['--stall-timeout <sec>']);
+  for (const key of ['--spec', '--dir', '--spec-file']) {
+    const result = runNode(WORKER, ['research', key]);
+    assert.equal(result.status, 2);
+    assert.equal(JSON.parse(result.stdout).code, 'MISSING_FLAG_VALUE');
+  }
+});
+
+test('快照读取中断时保留未知状态', async context => {
+  const root = makeTempDir('mhk-interrupted-');
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(root, 'a.js'), '1');
+  const before = await captureScopeDigestSnapshot(root, ['a.js']);
+  // 故障注入，模拟文件在读取期间失去访问权限。
+  context.mock.method(fs, 'createReadStream', async function* () {
+    yield Buffer.from('1');
+    throw new Error('read interrupted');
+  });
+  const after = await captureScopeDigestSnapshot(root, ['a.js']);
+  assert.equal(hasScopeSnapshotChanged(before, after), null);
+});
+
+test('captureScopeDigestSnapshot 与 hasScopeSnapshotChanged 覆盖增删改、无改与通配符未知', async (context) => {
+  const root = makeTempDir('mhk-scope-snap-');
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(root, 'a.js'), 'export const a = 1;\n');
+  const large = path.join(root, 'large.bin');
+  const descriptor = fs.openSync(large, 'w');
+  fs.ftruncateSync(descriptor, 64 * 1024 * 1024);
+  fs.closeSync(descriptor);
+  let heartbeat = false;
+  setImmediate(() => { heartbeat = true; });
+  const largeSnapshot = await captureScopeDigestSnapshot(root, ['large.bin']);
+  assert.equal(heartbeat, true);
+  const { createHash } = await import('node:crypto');
+  const expected = createHash('sha256');
+  const chunk = Buffer.alloc(1024 * 1024);
+  for (let i = 0; i < 64; i++) expected.update(chunk);
+  assert.equal(largeSnapshot.entries.get('large.bin'), 'file:' + expected.digest('hex'));
+  assert.equal((await captureScopeDigestSnapshot(root, ['.', '../external'])).complete, false);
+  const snap0 = await captureScopeDigestSnapshot(root, ['a.js', 'b.js']);
+  assert.equal(snap0.complete, true);
+  assert.equal(hasScopeSnapshotChanged(snap0, await captureScopeDigestSnapshot(root, ['a.js', 'b.js'])), false);
+
+  writeFile(path.join(root, 'a.js'), 'export const a = 2;\n');
+  assert.equal(hasScopeSnapshotChanged(snap0, await captureScopeDigestSnapshot(root, ['a.js', 'b.js'])), true);
+
+  const snap1 = await captureScopeDigestSnapshot(root, ['a.js', 'b.js']);
+  writeFile(path.join(root, 'b.js'), 'export const b = 1;\n');
+  assert.equal(hasScopeSnapshotChanged(snap1, await captureScopeDigestSnapshot(root, ['a.js', 'b.js'])), true);
+
+  const snap2 = await captureScopeDigestSnapshot(root, ['a.js', 'b.js']);
+  fs.unlinkSync(path.join(root, 'b.js'));
+  assert.equal(hasScopeSnapshotChanged(snap2, await captureScopeDigestSnapshot(root, ['a.js', 'b.js'])), true);
+
+  const globSnap = await captureScopeDigestSnapshot(root, ['src/*.js']);
+  assert.equal(globSnap.complete, false);
+  assert.equal(hasScopeSnapshotChanged(globSnap, await captureScopeDigestSnapshot(root, ['src/*.js'])), null);
+});
+
+test('executeWorkerPool 在 agentMessage 完成后等待退出确认，避免误报 APP_SERVER_STALLED', async (context) => {
+  const root = makeTempDir('mhk-stall-fallback-');
+  const ws = path.join(root, 'ws');
+  const codexHome = path.join(root, '.codex');
+  isolateWorkerRuntime(context, root);
+  writeFile(path.join(codexHome, 'config.toml'), 'model = "auto/gpt-6.3-astra"\n');
+  const target = path.join(ws, 'app.js');
+  writeFile(target, 'export const v = 1;\n');
+  const spec = path.join(root, 'spec.md');
+  writeFile(spec, '## Scope\n- `app.js`\n');
+  const modeFile = path.join(root, 'mode.txt');
+  writeFile(modeFile, 'stall-with-write');
+
+  const hybridBin = createMockCodexBin(root, `
+    import crypto from 'node:crypto';
+    import fs from 'node:fs';
+    import http from 'node:http';
+    const listenIdx = process.argv.indexOf('--listen');
+    if (!process.argv.includes('app-server') || listenIdx < 0) {
+      process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'thr-exec' }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'turn.started' }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'exec fallback ok' } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n');
+      process.exit(0);
+    }
+    const port = Number(new URL(process.argv[listenIdx + 1]).port);
+    const sendText = (socket, obj) => {
+      const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+      const header = payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      socket.write(Buffer.concat([header, payload]));
+    };
+    const srv = http.createServer();
+    srv.on('upgrade', (req, socket) => {
+      const key = req.headers['sec-websocket-key'];
+      const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      socket.write(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', 'Sec-WebSocket-Accept: ' + accept, '\\r\\n'].join('\\r\\n'));
+      let buf = Buffer.alloc(0);
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const opcode = buf[0] & 0x0f;
+          const masked = Boolean(buf[1] & 0x80);
+          let len = buf[1] & 0x7f;
+          let offset = 2;
+          if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); offset = 4; }
+          else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); offset = 10; }
+          const maskLen = masked ? 4 : 0;
+          if (buf.length < offset + maskLen + len) return;
+          const raw = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+          if (masked) { const mask = buf.subarray(offset, offset + 4); for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i & 3]; }
+          buf = buf.subarray(offset + maskLen + len);
+          if (opcode === 0x08) { socket.end(); return; }
+          if (opcode !== 0x01) continue;
+          const msg = JSON.parse(raw.toString('utf8'));
+          if (msg.method === 'initialize') { sendText(socket, { jsonrpc: '2.0', id: msg.id, result: {} }); continue; }
+          if (msg.method === 'thread/start') { sendText(socket, { jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-1' } } }); continue; }
+          if (msg.method === 'turn/start') {
+            const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+            sendText(socket, { jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-1' } } });
+            sendText(socket, { jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr-1', turn: { id: 'turn-1' } } });
+            sendText(socket, { jsonrpc: '2.0', method: 'item/completed', params: { threadId: 'thr-1', item: { id: 'm1', type: 'agentMessage', text: '准备写入' } } });
+            if (mode === 'stall-with-write') {
+              fs.writeFileSync(${JSON.stringify(target)}, 'export const v = 2;\\n', 'utf8');
+            }
+          }
+        }
+      });
+    });
+    srv.listen(port, '127.0.0.1');
+    process.on('SIGTERM', () => srv.close(() => process.exit(0)));
+  `);
+  const baseWorker = (id) => ({
+    id, label: id, spec_file: spec, scope_entries: ['app.js'],
+    agent_preset: { name: 'dev-worker', model: 'auto/gpt-6.3-astra', developer_instructions: '' },
+    effective_model: 'auto/gpt-6.3-astra', model_for_cli: 'auto/gpt-6.3-astra',
+    effective_effort: 'medium', effective_subagent_effort: 'medium', service_tier: '',
+    sandbox: 'workspace-write', logical_sandbox: 'workspace-write', require_git: false,
+    ephemeral: true, no_subagents: true, prompt_input: 'edit app.js',
+    attempt_summary_file: path.join(root, `${id}-summary.md`),
+    attempt_run_log_file: path.join(root, `${id}-run.log`),
+  });
+
+  const init = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--scope', 'app.js']).stdout);
+  const running = executeWorkerPool({
+    task: { task_id: init.task_id },
+    workers: [baseWorker('W1')],
+    workDir: ws,
+    channel: 'auto',
+    codexBin: { bin: hybridBin, version: '0.178.0', is_override: false },
+    codexHome,
+    stallTimeoutSec: 0.2,
+    ttftTimeoutSec: 5,
+    quiet: true,
+    actionName: 'parallel',
+  });
+  const activity = () => JSON.parse(runNode(HANDOFF, ['doctor', '--json']).stdout).active.tasks[0].worker_active;
+  while (!fs.existsSync(path.join(root, 'W1-run.log'))) {
+    if (await Promise.race([running, new Promise(resolve => setTimeout(() => resolve(null), 25))])) break;
+  }
+  const active = activity();
+  const out1 = await running;
+  assert.equal(active, true);
+  assert.equal(activity(), false);
+  assert.equal(out1.results[0].exit_code, 126);
+  assert.equal(out1.results[0].has_file_change, true);
+  assert.equal(out1.results[0].file_change_status, 'changed');
+  assert.equal(out1.results[0].file_change_source, 'scope-snapshot');
+  assert.equal(out1.results[0].retries_stall, 0);
+  assert.equal(out1.results[0].last_event_method, 'item/completed');
+  assert.equal(out1.results[0].last_item_type, 'agentMessage');
+  assert.equal(out1.results[0].first_token_seen, true);
+  assert.ok(out1.results[0].silence_ms > 0);
+  assert.equal(out1.results[0].termination_reason, 'APP_SERVER_STALLED');
+
+  writeFile(modeFile, 'stall-without-write');
+  const execRes = await executeWorkerPool({
+    workers: [baseWorker('W2')],
+    workDir: ws,
+    channel: 'auto',
+    codexBin: { bin: hybridBin, version: '0.178.0', is_override: false },
+    codexHome,
+    stallTimeoutSec: 0.2,
+    ttftTimeoutSec: 5,
+    quiet: true,
+    actionName: 'parallel',
+  });
+  assert.equal(execRes.results[0].exit_code, 0);
+  assert.equal(execRes.results[0].channel, 'exec');
+  assert.equal(execRes.results[0].retries_stall, 1);
+  assert.equal(execRes.results[0].fallback_channel, 'exec');
+  assert.equal(execRes.results[0].termination_reason, 'COMPLETED');
+  const noScope = await executeWorkerPool({
+    workers: [{ ...baseWorker('W3'), scope_entries: [] }],
+    workDir: ws, channel: 'auto', codexHome, quiet: true,
+    codexBin: { bin: hybridBin, version: '0.178.0', is_override: false },
+    stallTimeoutSec: 0.2, ttftTimeoutSec: 5, actionName: 'parallel',
+  });
+  assert.equal(noScope.results[0].file_change_status, 'unknown');
+  assert.equal(noScope.results[0].retries_stall, 0);
+  const stats = runNode(WORKER, ['stats', '--json-only']);
+  assert.equal(JSON.parse(stats.stdout).total_calls, 4);
+  assert.equal(execRes.results[0].file_change_status, 'unchanged');
+  assert.equal(execRes.results[0].file_change_source, 'verified-none');
+  assert.match(execRes.results[0].summary_preview, /exec fallback ok/);
+});
+
+test('runLockedJudge 在派发前拦截 Scope 越界、缺失验证证据与验证失败且不消耗配额', async (context) => {
+  const root = makeTempDir('mhk-judge-preflight-');
+  const controlDir = path.join(root, 'control');
+  const codexHome = path.join(root, '.codex');
+  const ws = path.join(root, 'ws');
+  const spec = path.join(ws, 'spec.md');
+  let hits = 0;
+  const { codexBin } = await createMockAppServerCodexBin(context, root, () => {
+    hits++;
+    return { text: '独立裁判结论: PASS\n需求贴合与 Scope 纯净度: 5/5\n边界与异常完备性: 5/5\n架构契约一致性: 5/5\n可运行证据完整度: 5/5' };
+  });
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(codexHome, 'config.toml'), 'model = "auto/gpt-6.3-astra"\n');
+  writeFile(path.join(codexHome, 'agents', 'code-reviewer.toml'), 'model = "auto/gpt-6.2-sol"\n');
+  writeFile(path.join(ws, 'a.js'), 'export const a = 1;\n');
+  writeFile(spec, '## Scope\n- `a.js`\n');
+  const env = { GEMPIE_HOME: controlDir, CODEX_HOME: codexHome, CODEX_BIN: codexBin };
+  const init = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--title', '裁判前置预检测试', '--scope', 'a.js'], { env }).stdout);
+  runNode(HANDOFF, ['status', '--task', init.task_id, '--phase', 'EXEC'], { env });
+
+  const missing = runNode(WORKER, ['judge', '--task', init.task_id, '--spec-file', spec, '--channel', 'app-server'], { env });
+  assert.equal(missing.status, 2, missing.stdout);
+  assert.equal(JSON.parse(missing.stdout).code, 'VERIFY_EVIDENCE_MISSING');
+  assert.equal(hits, 0);
+
+  const inspect = JSON.parse(runNode(HANDOFF, ['inspect', '--task', init.task_id], { env }).stdout);
+  assert.equal(inspect.task.phase, 'EXEC');
+  writeFile(inspect.task.verify_log_path, [
+    'Attempt-ID: ' + inspect.task.execution_token,
+    'Workspace-SHA256: ' + '0'.repeat(64),
+    '[VerifyGate] Contract: test', '--- [Test] node --test ---', 'ExitCode: 0',
+  ].join('\n'));
+  const stale = runNode(WORKER, ['judge', '--task', init.task_id, '--spec-file', spec], { env });
+  assert.equal(JSON.parse(stale.stdout).verify_status, 'stale');
+  assert.equal(JSON.parse(stale.stdout).preflight_phase, 'EXEC');
+  writeFile(inspect.task.verify_log_path, [
+    'Attempt-ID: ' + inspect.task.execution_token,
+    'Workspace-SHA256: ' + inspect.workspace_revision,
+    '[VerifyGate] Contract: test',
+    '--- [Test] node --test ---',
+    'ExitCode: 1',
+  ].join('\n'));
+  const failed = runNode(WORKER, ['judge', '--task', init.task_id, '--spec-file', spec, '--channel', 'app-server'], { env });
+  assert.equal(failed.status, 2, failed.stdout);
+  assert.equal(JSON.parse(failed.stdout).code, 'VERIFY_FAILED');
+  assert.equal(JSON.parse(fs.readFileSync(inspect.task.state_path, 'utf8')).phase, 'FIX_REQUIRED');
+  assert.equal(hits, 0);
+
+  writeFile(inspect.task.verify_log_path, [
+    `Attempt-ID: ${inspect.task.execution_token}`,
+    `Workspace-SHA256: ${inspect.workspace_revision}`,
+    '[VerifyGate] Contract: test',
+    '--- [Test] node --test ---',
+    'ExitCode: 0',
+  ].join('\n'));
+  writeFile(path.join(ws, 'extra.js'), 'export const extra = 1;\n');
+  const drift = runNode(WORKER, ['judge', '--task', init.task_id, '--spec-file', spec, '--channel', 'app-server'], { env });
+  assert.equal(drift.status, 2, drift.stdout);
+  const driftOut = JSON.parse(drift.stdout);
+  assert.equal(driftOut.code, 'SCOPE_DRIFT_BEFORE_JUDGE');
+  assert.ok(driftOut.scope_violations.includes('extra.js'));
+  assert.equal(driftOut.preflight_phase, 'FIX_REQUIRED');
+  assert.equal(hits, 0);
+  const budgetFile = path.join(controlDir, 'runtime', 'judge-budgets', judgeBudgetId(inspect.task) + '.json');
+  assert.equal(fs.existsSync(budgetFile), false);
 });

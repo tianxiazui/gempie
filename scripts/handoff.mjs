@@ -38,6 +38,8 @@ import {
   decodeVerifyLogBuffer as decodeVerifyLogBufferShared,
   isSensitiveReviewPath,
   withKernelLock,
+  workerPipePrefix,
+  resolveKernelLockEndpoint,
 } from './harness-lib.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -141,7 +143,7 @@ function moveFileSafe(src, dst) {
 
 async function cmdInit(flags) {
   const rawDir = flags.dir;
-  if (!rawDir || typeof rawDir !== 'string') fail('MISSING_DIR', 'init 命令必须提供 --dir <目标目录>。');
+  if (!rawDir || typeof rawDir !== 'string') fail('MISSING_DIR', 'init 命令必须提供 --dir <目标目录>（可选：--plan-file <file> --title <text> --parent-task <id>；不支持 --workspace）。');
   if (!fs.existsSync(rawDir)) fail('DIR_NOT_FOUND', `目标目录不存在: ${rawDir}`);
   if (!fs.statSync(rawDir).isDirectory()) fail('NOT_A_DIRECTORY', `指定路径不是目录: ${rawDir}`);
   const workspace = resolveDisplayDir(rawDir);
@@ -616,7 +618,18 @@ function cmdList() {
   succeed({ action: 'list', latestTaskId: index.latestTaskId, byWorkspace: index.byWorkspace, count: tasks.length, tasks: tasks.map(summarizeTask) });
 }
 
-function runDoctor({ paths = getHarnessPaths(), pruneDays = 7, kitRoot = KIT_ROOT } = {}) {
+function inspectTaskActivity(paths, taskId, pipes) {
+  if (!pipes) return { worker_active: null, state_locked: null, judge_locked: null };
+  const lock = suffix => path.basename(resolveKernelLockEndpoint(path.join(paths.LOGS_DIR, taskId + suffix)));
+  const prefix = path.basename(workerPipePrefix(paths.LOGS_DIR, taskId));
+  return {
+    worker_active: pipes.some(name => name.startsWith(prefix)),
+    state_locked: pipes.includes(lock('.state.lock')),
+    judge_locked: pipes.includes(lock('.judge.lock')),
+  };
+}
+
+function runDoctor({ paths = getHarnessPaths(), pruneDays = 7, kitRoot = KIT_ROOT, taskId } = {}) {
   const now = Date.now(), staleCutoff = now - 86400000, pruneCutoff = now - Number(pruneDays) * 86400000;
   const listDir = (dir) => { try { return fs.readdirSync(dir); } catch { return []; } };
   const activeFiles = listDir(paths.ACTIVE_DIR);
@@ -624,6 +637,27 @@ function runDoctor({ paths = getHarnessPaths(), pruneDays = 7, kitRoot = KIT_ROO
   const activePlans = new Set(activeFiles.filter((n) => n.endsWith('.md')));
   const activeStateIds = new Set(activeStates.map((n) => n.slice(0, -11)));
   const zombies = activeStates.filter((n) => { try { return fs.statSync(path.join(paths.ACTIVE_DIR, n)).mtimeMs < staleCutoff; } catch { return false; } });
+  let pipes = null;
+  if (process.platform === 'win32') {
+    try { pipes = fs.readdirSync('\\\\.\\pipe\\').filter(name => name.startsWith('gempie-lock-')); }
+    catch { pipes = null; }
+  }
+  const phases = new Map();
+  const tasks = scanActiveTasksDir(paths.ACTIVE_DIR, paths.LOGS_DIR).map(task => {
+    phases.set(task.phase, (phases.get(task.phase) || 0) + 1);
+    const activity = inspectTaskActivity(paths, task.task_id, pipes);
+    const info = {
+      task_id: task.task_id, phase: task.phase, updated_at: task.updated_at,
+      stale: task._updatedMs < staleCutoff, ...activity,
+    };
+    if (task.task_id === taskId) {
+      const gate = collectAcceptanceGateLib(task, { includeGit: false, runtimeDir: paths.RUNTIME_DIR });
+      info.archive_blockers = gate.blockers;
+      info.can_archive = gate.ok && Object.values(activity).every(value => value === false);
+    }
+    return info;
+  });
+  if (taskId && !tasks.some(task => task.task_id === taskId)) fail('TASK_NOT_FOUND', '请指定活动任务编号。');
   let archiveBytes = 0, archiveCount = 0;
   for (const n of listDir(paths.ARCHIVE_DIR)) { try { const s = fs.statSync(path.join(paths.ARCHIVE_DIR, n)); if (s.isFile()) { archiveCount++; archiveBytes += s.size; } } catch {} }
   let oldLogs = 0, oldLogBytes = 0, deprecatedDirs = 0;
@@ -636,7 +670,10 @@ function runDoctor({ paths = getHarnessPaths(), pruneDays = 7, kitRoot = KIT_ROO
   const globalText = fs.existsSync(globalPath) ? readUtf8(globalPath) : '';
   return {
     ok: true, action: 'doctor',
-    active: { stale_zombies: zombies.length, orphan_plans: [...activePlans].filter((n) => !activeStateIds.has(n.slice(0, -3))).length, orphan_states: activeStates.filter((n) => !activePlans.has(n.slice(0, -11) + '.md')).length },
+    active: {
+      count: activeStates.length, unreadable: activeStates.length - tasks.length,
+      phases: Object.fromEntries(phases), tasks,
+      stale_zombies: zombies.length, orphan_plans: [...activePlans].filter((n) => !activeStateIds.has(n.slice(0, -3))).length, orphan_states: activeStates.filter((n) => !activePlans.has(n.slice(0, -11) + '.md')).length },
     archive: { count: archiveCount, bytes: archiveBytes },
     logs: { older_than_days: Number(pruneDays), count: oldLogs, bytes: oldLogBytes, deprecated_dirs: deprecatedDirs },
     lessons: { lines: lessonsText ? lessonsText.split(/\r?\n/).length : 0, bytes: Buffer.byteLength(lessonsText) },
@@ -793,12 +830,44 @@ function buildReviewPack({ task, diffLines = 120 } = {}) {
     '## 变更文件列表', ...(changed.length ? changed.map((f) => `- \`${f}\``) : ['- (无变更)']), '',
     '## 变更摘要片段', ...snippets, '', '## Verify 证据摘要', verifyFence, verifyTail, verifyFence,
   ].join('\n'));
-  return { ok: true, action: 'review-pack', task_id: task.task_id, review_pack_path: packPath, changed_files: changed, diff_complete: completeDiffs === changed.length, scope_violations: inspection.scopeViolations, verify_valid: acceptance.verify?.valid === true };
+  const { _meta, ...verification } = acceptance.verify;
+  return {
+    ok: true, action: 'review-pack', task_id: task.task_id, review_pack_path: packPath,
+    changed_files: changed, diff_complete: completeDiffs === changed.length,
+    scope_violations: inspection.scopeViolations,
+    verification,
+    workspace_revision: acceptance.revision,
+    verify_valid: verification.valid,
+    verify_status: verification.status,
+    verify_reason: verification.reason,
+    baseline_path: task.baseline_path || '',
+  };
 }
+
+const HANDOFF_HELP = {
+  ok: true,
+  action: 'help',
+  usage: 'node handoff.mjs <command> [flags]',
+  commands: {
+    init: '初始化任务单与基线；必填: --dir <path>；可选: --plan-file <file> --title <text> --slug <slug> --template <impl|bugfix|research> --parent-task <id>',
+    resolve: '解析活动任务；可选: --task <id> | --dir <path>',
+    status: '更新任务阶段；可选: --task <id> --phase <PLAN|FIX_REQUIRED|EXEC|READY_FOR_ACCEPT|BLOCKED> --inc-attempt',
+    inspect: '检查变更、越界与验证状态；可选: --task <id> | --dir <path>',
+    reject: '打回验收；可选: --task <id> --route <IMPL_FIX|ARCH_MISMATCH|EVIDENCE_ONLY> --reason <text>',
+    'scope-add': '扩充 Scope 白名单；必填: --add <p1,p2>；可选: --task <id> --reason <text>',
+    archive: '门禁验收后归档任务；可选: --task <id> | --dir <path>',
+    list: '列出活动任务单',
+    doctor: '健康体检，指定 --task <id> 检查归档条件；可选: --prune-days <n> --json',
+    repomap: '生成目录符号索引；可选: --dir <path> --out <file> --max-files <n> --json',
+    'review-pack': '生成 Diff-Only 最小审查包；可选: --task <id> | --dir <path> --diff-lines <n> --json',
+    help: '输出命令帮助信息',
+  },
+};
 
 async function main() {
   const { command, flags } = parseCliArgs(process.argv);
   const outJson = (res) => flags.json ? process.stdout.write(`${JSON.stringify(res)}\n`) : succeed(res);
+  if (flags.help || command === 'help') return outJson(HANDOFF_HELP);
   switch (command) {
     case 'init': return cmdInit(flags);
     case 'resolve': return cmdResolve(flags);
@@ -808,7 +877,7 @@ async function main() {
     case 'scope-add': return await cmdScopeAdd(flags);
     case 'archive': return await cmdArchive(flags);
     case 'list': return cmdList();
-    case 'doctor': return outJson(runDoctor({ pruneDays: flags['prune-days'] || 7 }));
+    case 'doctor': return outJson(runDoctor({ pruneDays: flags['prune-days'] || 7, taskId: flags.task }));
     case 'repomap': {
       for (const k of ['dir', 'work-dir', 'out']) {
         if (flags[k] !== undefined && (typeof flags[k] !== 'string' || !flags[k].trim())) fail('MISSING_FLAG_VALUE', `--${k} 必须指定非空路径值。`);
@@ -820,7 +889,7 @@ async function main() {
       return outJson(buildReviewPack({ task, diffLines: Number(flags['diff-lines']) > 0 ? Number(flags['diff-lines']) : 120 }));
     }
     default:
-      fail('UNKNOWN_COMMAND', `未知子命令: ${command || '(空)'}。支持: init | resolve | status | inspect | reject | scope-add | archive | list | doctor | repomap | review-pack`);
+      fail('UNKNOWN_COMMAND', `未知子命令: ${command || '(空)'}。支持: init | resolve | status | inspect | reject | scope-add | archive | list | doctor | repomap | review-pack | help`);
   }
 }
 

@@ -35,6 +35,7 @@ function verificationFixture(context) {
   const hooks = {
     'harness-session-start': { enabled: true, SessionStart: [command('session-start.js')] },
     'harness-before-tool': { enabled: true, PreToolUse: [{ hooks: [command('before-tool-guard.js')] }] },
+    'harness-codex-report': { enabled: true, PostToolUse: [{ hooks: [command('codex-report-inbox.js')] }] },
   };
   const hooksPath = path.join(gemini, 'hooks.json');
   writeFile(hooksPath, JSON.stringify(hooks));
