@@ -1,5 +1,28 @@
 # 修改记录
 
+## v1.3.4（2026 年 12 月 25 日）
+
+本版以 `d95ca1d` (`v1.3.3`) 为基础，发布包为 `Gempie-20261225.zip`。
+
+### Gemini 实时回报 Hook 迁移至 `PreInvocation`
+
+- `scripts/apply-config.mjs` 将 `~/.gemini/config/hooks.json` 中的 `harness-codex-report` 由 `PostToolUse` 迁移为无 `matcher` 的扁平 `PreInvocation` 数组，并同步更新 `scripts/verify.mjs` 与 `tests/verify-config.test.mjs`。
+- `assets/hooks/codex-report-inbox.js` 严格按 Antigravity `PreInvocation` 协议输出 `{ injectSteps, terminationBehavior: "" }`，同时填充模型侧 `systemMessage` 与前端内联渲染字段 `metadata.user_markdown`（兼容 `workspacePaths` 与多轮游标增量读取）。
+- `tests/harness-report.test.mjs` 新增顶层键约束、`metadata.user_markdown` 与多轮 `PreInvocation` 游标增量读取回归用例。
+
+### 子代理模板迁移至 `auto/gpt-6.3-astra` 与 Magpie Hook 清理
+
+- `file-searcher`、`fast-coder`、`dev-worker` 与 `code-reviewer` 四个项目模板统一迁移至 `auto/gpt-6.3-astra`，按编程提示词约束收紧角色边界，补充独立判断、可恢复阻塞处理、正常入口验证与真实退出码要求，并同步更新 `assets/skills/harness-auto/REFERENCE.md`。
+- `scripts/apply-config.mjs` 从 Magpie `library.json` 移除 `harness-codex-report`（仅由部署脚本直接维护在 Gemini `PreInvocation` 配置中），消除 Antigravity 分发告警；新增 `reassertManagedMagpieAssets` 在同步后校验并写回受管模板与哈希，配套补充 `tests/deployment.test.mjs` 回归用例。
+
+### 文档重写
+
+- 重写 `README.md`（保留顶部标题、「守护全世界最好的Gemini猫猫」及配图 `docs/gemini-cat.jpg`），新增工作流 Mermaid 流程图、技能与子代理超时矩阵、双层目录树、`handoff.mjs` / `codex-worker.mjs` 命令速查表与环境变量说明，并对齐当前 9 个受管脚本、3 个 Hook、3 个技能、4 个子代理及 12 个测试套件。
+
+### 回归验证
+
+- 本机 `deploy.ps1` 部署退出码 `0`；全量 `verify.ps1` 自检通过 `32/32` 项，12 个测试文件 `176/176` 用例通过（`fail 0`、`skipped 0`），`git diff --check` 通过。
+
 ## v1.3.3（2026 年 12 月 23 日）
 
 本版以 `9a1c1e9` (`v1.3.2`) 为基础，发布包为 `Gempie-20261223.zip`。

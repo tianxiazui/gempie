@@ -6,10 +6,10 @@
 
 | 角色 | 名称 | 默认模型 | 定位 |
 |---|---|---|---|
-| 探查 | `file-searcher` | `auto/gpt-6.1-terra` | 只读符号与行号锚点定位 |
+| 探查 | `file-searcher` | `auto/gpt-6.3-astra` | 只读符号与行号锚点定位 |
 | 极速施工与自愈 | `fast-coder` | `auto/gpt-6.3-astra` (`codex-worker` 默认 `medium`) | 推荐单切片 1 个主文件（至多 `2` 个文件）、净改 `30–120` 行（上限 `150` 行）、Spec `≤3KB` 的原子微切片，以及门禁/单测/裁判扣分原地微修；优先 `nodes` + 精确 `deps` |
 | 深度施工 | `dev-worker` | `auto/gpt-6.3-astra` | L2 跨文件核心业务逻辑、前后端实现与重度状态重构（推荐单节点 Scope `≤4` 个文件、Spec `≤8KB`） |
-| 代码评审 | `code-reviewer` | `auto/gpt-6.2-sol` | 唯一只读异构裁判；L1（`--fast`）Diff-Only 快审（`medium`），L2 深度前后端质量与安全审查（`high`） |
+| 代码评审 | `code-reviewer` | `auto/gpt-6.3-astra` | 唯一只读代码与契约裁判；L1（`--fast`）Diff-Only 快审（`medium`），L2 深度前后端质量与安全审查（`high`） |
 
 ## 流水线与常用命令
 
@@ -18,7 +18,7 @@
 - **一键流水线总线**：`codex-worker.mjs pipeline --task <id> [--dag <dag.json>] [--tier L0|L1|L2] [--judge-tier skip|fast|full] [--max-fix-rounds 2] [--max-concurrent <n>] [--allow-coarse-slice] [--full] [--auto-archive]`
   - `L0`：跳过施工与裁判，直走 `precheck` + `run-verify`。
   - `L1`：Batch 并发 `fast-coder` -> 增量校验 -> 失败自动 `fast-coder` 原地自愈（连续 2 轮同指纹熔断）-> `code-reviewer`（`--fast`）快审。
-  - `L2`：重型开发与全量异构四维审查。
+  - `L2`：重型开发与全量四维审查。
 - **传统独立入口**：`research` / `parallel [--max-concurrent <n>] [--allow-coarse-slice]` / `threads` / `queue` / `gate --auto-judge-spec --auto-archive` / `rework --task <id>` / `stats`。
 - **切片机械护栏**：`pipeline` 与 `parallel` 默认检查切片粒度；超出约定上限会以 `SLICE_TOO_COARSE` 阻止派发。仅在确认必须保留较粗切片时显式传入 `--allow-coarse-slice` 放行；用 `--max-concurrent <n>` 限定批内并发路数。
 

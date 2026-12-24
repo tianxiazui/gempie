@@ -105,8 +105,8 @@ check('反重力 hooks.json 工具拦截命令指向操控目录', guard?.enable
   guard.PreToolUse?.some((group) => group?.hooks?.some((entry) =>
     entry?.type === 'command' && entry.command === hookCommand('before-tool-guard.js'))));
 check('反重力 hooks.json Codex 回报 Hook 指向操控目录', reportHook?.enabled === true &&
-  reportHook.PostToolUse?.some((group) => group?.hooks?.some((entry) =>
-    entry?.type === 'command' && entry.command === hookCommand('codex-report-inbox.js'))));
+  reportHook.PreInvocation?.some((entry) =>
+    entry?.type === 'command' && entry.command === hookCommand('codex-report-inbox.js')));
 
 for (const sk of ['harness-auto', 'postmortem', 'doc-garden']) {
   check(`Skill [${sk}] 在双端就位`, isExistingFile(path.join(HOME, '.gemini', 'config', 'skills', sk, 'SKILL.md')) && isExistingFile(path.join(HOME, '.codex', 'skills', sk, 'SKILL.md')));

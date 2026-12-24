@@ -505,6 +505,28 @@ async function reconcileAppliedCodexSubagents(libJson, codexAgentsDir, subagentE
   return true;
 }
 
+async function reassertManagedMagpieAssets(magpieLibDir, libJsonPath, subagentTemplates, desiredLibJson) {
+  const subagentDir = path.join(magpieLibDir, 'subagents');
+  await ensureDir(subagentDir);
+  await Promise.all(subagentTemplates.map(({ file, rawTemplate }) =>
+    writeUtf8IfChanged(path.join(subagentDir, file), rawTemplate)));
+
+  const current = await fsp.readFile(libJsonPath, 'utf8')
+    .then((text) => JSON.parse(text))
+    .catch(() => ({}));
+  const next = {
+    ...current,
+    subagents: desiredLibJson.subagents,
+    hooks: (Array.isArray(current.hooks) ? current.hooks : [])
+      .filter((hook) => hook?.name !== 'harness-codex-report'),
+  };
+  if (!isLibrarySemanticallyEqual(current, next)) {
+    await atomicWrite(libJsonPath, JSON.stringify(next, null, 2));
+    return true;
+  }
+  return false;
+}
+
 async function mapAgentTomlFiles(files, update) {
   const keys = await Promise.all(files.map(async (f) => { const rp = await fsp.realpath(f).catch(() => f); return process.platform === 'win32' ? rp.toLowerCase() : rp; }));
   const pending = new Map();
@@ -676,7 +698,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   hookMap.delete('harness-after-tool');
   hookMap.set('harness-session-start', { name: 'harness-session-start', description: '开局自检分支、脏工作区与本地活动 Plan', event: 'session-start', command: `${buildHookCommand('session-start.js')} --cli`, timeout: 10, agents: ['codex'] });
   hookMap.set('harness-before-tool', { name: 'harness-before-tool', description: '高危命令与删减测试断言硬拦截', event: 'before-tool', matcher: 'Bash|run_command|Write|Edit|MultiEdit|write_file|edit_file', command: `${buildHookCommand('before-tool-guard.js')} --cli`, timeout: 10, agents: ['codex'] });
-  hookMap.set('harness-codex-report', { name: 'harness-codex-report', description: '将 Codex 技能进展分发到 Gemini 会话上下文', event: 'after-tool', command: buildHookCommand('codex-report-inbox.js'), timeout: 5, agents: ['agy', 'antigravity'] });
+  hookMap.delete('harness-codex-report');
   libJson.hooks = Array.from(hookMap.values());
   const envMap = new Map((Array.isArray(libJson.env) ? libJson.env : []).map((e) => [e.name, e]));
   for (const [k, v] of [['CI', 'true'], ['NO_COLOR', '1'], ['PAGER', 'cat']]) envMap.set(k, { name: k, value: v, agents: ['codex'] });
@@ -690,7 +712,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   });
   libJson.env = Array.from(envMap.values());
 
-  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...ALL_SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-codex-report', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
+  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...ALL_SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
   if (libJson.applied?.claude && typeof libJson.applied.claude === 'object') {
     for (const [secKey, sec] of Object.entries(libJson.applied.claude)) {
       if (Array.isArray(sec)) {
@@ -718,6 +740,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
     runMagpieSync(magpieExe, { preserveClaudeMd: true });
     await fsp.unlink(pendingSync);
   } else console.log('[skip] Magpie library 无变更，跳过 sync');
+  const magpieAssetsChanged = await reassertManagedMagpieAssets(magpieLibDir, libJsonPath, subagentTemplates, libJson);
   const retiredCodexRemoved = (await Promise.all(
     RETIRED_SUBAGENTS.flatMap((name) => [
       removePathIfPresent(path.join(codexAgentsDir, `${name}.toml`)),
@@ -725,7 +748,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
     ]),
   )).some(Boolean);
   const modelsChanged = await restoreMissingCodexAgentModels(codexAgentsDir, subagentEntries);
-  if (shouldSync || modelsChanged || retiredCodexRemoved) {
+  if (shouldSync || magpieAssetsChanged || modelsChanged || retiredCodexRemoved) {
     const postLib = (await pathExists(libJsonPath)) ? JSON.parse(await readUtf8(libJsonPath)) : structuredClone(libJson);
     if (await reconcileAppliedCodexSubagents(postLib, codexAgentsDir, subagentEntries)) await atomicWrite(libJsonPath, JSON.stringify(postLib, null, 2));
   }
@@ -777,7 +800,7 @@ async function deployGeminiHooks(hooksJsonPath) {
     ...existing,
     'harness-session-start': { enabled: true, SessionStart: [{ type: 'command', command: buildHookCommand('session-start.js'), timeout: 10 }] },
     'harness-before-tool': { enabled: true, PreToolUse: [{ matcher: 'run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content', hooks: [{ type: 'command', command: buildHookCommand('before-tool-guard.js'), timeout: 10 }] }] },
-    'harness-codex-report': { enabled: true, PostToolUse: [{ matcher: 'run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content', hooks: [{ type: 'command', command: buildHookCommand('codex-report-inbox.js'), timeout: 5 }] }] },
+    'harness-codex-report': { enabled: true, PreInvocation: [{ type: 'command', command: buildHookCommand('codex-report-inbox.js'), timeout: 5 }] },
   }, null, 2));
 }
 

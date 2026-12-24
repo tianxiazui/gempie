@@ -20,10 +20,16 @@ test('Codex 回报桥写入三段式消息并由 Gemini Hook 注入', async () =
       encoding: 'utf8',
     });
     const parsed = JSON.parse(output);
-    const message = parsed.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.deepEqual(Object.keys(parsed).sort(), ['injectSteps', 'terminationBehavior']);
+    assert.equal(parsed.terminationBehavior, '');
+    const step = parsed.injectSteps?.[0]?.systemMessage || {};
+    const message = step.systemMessage || '';
+    const userMarkdown = step.metadata?.user_markdown || '';
     assert.match(message, /进展：Codex 已生成二级切片/);
     assert.match(message, /结果与原因：DAG 校验通过，结果与原因合并/);
     assert.match(message, /处理结果：开始执行 Worker/);
+    assert.match(userMarkdown, /Codex 实时回报/);
+    assert.match(userMarkdown, /进展：Codex 已生成二级切片/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -40,7 +46,7 @@ test('Gemini 回报 Hook 仅在显式技能会话读取，并拒绝负游标', a
     const plain = JSON.parse(execFileSync(process.execPath, [hook], {
       env, input: JSON.stringify({ conversationId: 'plain', lastUserInput: '普通对话' }), encoding: 'utf8',
     }));
-    assert.deepEqual(plain, { injectSteps: [] });
+    assert.deepEqual(plain, { injectSteps: [], terminationBehavior: '' });
     fs.mkdirSync(path.join(root, 'runtime', 'reports', 'live'), { recursive: true });
     fs.writeFileSync(path.join(root, 'runtime', 'reports', 'live', 'gemini-cursor.json'), JSON.stringify({ filtered: -4 }));
     const filtered = JSON.parse(execFileSync(process.execPath, [hook], {
@@ -76,6 +82,51 @@ test('Gemini Hook 按工作区过滤回报，并回收过期锁', async () => {
     assert.match(message, /工作区 A/);
     assert.doesNotMatch(message, /工作区 B/);
     assert.equal(fs.existsSync(lock), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Gemini PreInvocation 多次调用按游标增量读取回报并支持 workspacePaths', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gempie-report-preinvocation-'));
+  try {
+    const env = { ...process.env, GEMPIE_HOME: root, CI: 'true', NO_COLOR: '1', PAGER: 'cat' };
+    const script = path.resolve('scripts/harness-report.mjs');
+    const hook = path.resolve('assets/hooks/codex-report-inbox.js');
+    const emit = (phase, progress) => {
+      const command = 'import { emitHarnessReport } from ' + JSON.stringify(pathToFileURL(script).href) +
+        '; const r=emitHarnessReport({phase:' + JSON.stringify(phase) + ',progress:' + JSON.stringify(progress) +
+        ',resultAndReason:"原因",handling:"处理",workspace:' + JSON.stringify(root) + '}); if(!r.written) process.exit(1);';
+      execFileSync(process.execPath, ['--input-type=module', '-e', command], { env, stdio: 'pipe' });
+    };
+    const invoke = (invocationNum) => JSON.parse(execFileSync(process.execPath, [hook], {
+      env,
+      input: JSON.stringify({
+        conversationId: 'preinvocation-test',
+        lastUserInput: '/harness-auto 继续执行',
+        invocationNum,
+        initialNumSteps: invocationNum,
+        workspacePaths: [root],
+      }),
+      encoding: 'utf8',
+    }));
+    emit('第一阶段', '第一条回报');
+    const first = invoke(0);
+    const firstMessage = first.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(firstMessage, /第一条回报/);
+    assert.doesNotMatch(firstMessage, /第二条回报/);
+
+    const empty = invoke(1);
+    assert.deepEqual(empty, { injectSteps: [], terminationBehavior: '' });
+
+    emit('第二阶段', '第二条回报');
+    const second = invoke(2);
+    const secondMessage = second.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(secondMessage, /第二条回报/);
+    assert.doesNotMatch(secondMessage, /第一条回报/);
+
+    const repeated = invoke(3);
+    assert.deepEqual(repeated, { injectSteps: [], terminationBehavior: '' });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

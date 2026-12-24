@@ -91,15 +91,22 @@ function readNewMessages(eventsPath, cursorPath, payload) {
   return result.messages || [];
 }
 
+function writeHookOutput(injectSteps = []) {
+  process.stdout.write(JSON.stringify({ injectSteps, terminationBehavior: '' }));
+}
+
 function main() {
   const payload = readPayload();
-  if (!isHarnessSession(payload)) return process.stdout.write(JSON.stringify({ injectSteps: [] }));
+  if (!isHarnessSession(payload)) return writeHookOutput();
   const root = path.resolve(process.env.GEMPIE_HOME || path.join(os.homedir(), '.gempie'));
   const eventsPath = path.join(root, 'runtime', 'reports', 'live', 'codex-events.jsonl');
   const cursorPath = path.join(root, 'runtime', 'reports', 'live', 'gemini-cursor.json');
   const messages = readNewMessages(eventsPath, cursorPath, payload);
-  const inject = messages.length ? ['[Codex 实时回报]', ...messages, '[回报处理约束] 仅观察 Codex 进展。一级粗拆由 Gemini 完成，Codex 负责二级微切片、执行、验证和评审。'].join('\n\n') : '';
-  process.stdout.write(JSON.stringify(inject ? { injectSteps: [{ systemMessage: { systemMessage: inject } }] } : { injectSteps: [] }));
+  if (!messages.length) return writeHookOutput();
+  const body = ['[Codex 实时回报]', ...messages].join('\n\n');
+  const modelText = [body, '[回报处理约束] 仅观察 Codex 进展。一级粗拆由 Gemini 完成，Codex 负责二级微切片、执行、验证和评审。'].join('\n\n');
+  const userMarkdown = ['**Codex 实时回报**', ...messages.map((message) => message.replace(/\n/g, '  \n'))].join('\n\n');
+  writeHookOutput([{ systemMessage: { systemMessage: modelText, metadata: { user_markdown: userMarkdown } } }]);
 }
 
-try { main(); } catch { process.stdout.write(JSON.stringify({ injectSteps: [] })); }
+try { main(); } catch { writeHookOutput(); }

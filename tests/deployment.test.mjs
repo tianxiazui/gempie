@@ -393,6 +393,23 @@ test('仅有 Markdown 时同步缺少 TOML 必须报错，重试可补齐模型'
   assert.equal(fs.readFileSync(markdown, 'utf8'), 'personal');
 });
 
+test('部署移除 Magpie Antigravity Hook 注册并保持四个子代理模板与模型一致', (context) => {
+  const { file, success } = installation(context);
+  success('deploy');
+
+  const library = JSON.parse(fs.readFileSync(file('data dir', 'library.json'), 'utf8'));
+  assert.equal(library.hooks?.some((hook) => hook.name === 'harness-codex-report'), false);
+  for (const name of ['file-searcher', 'fast-coder', 'dev-worker', 'code-reviewer']) {
+    const source = fs.readFileSync(path.join(KIT_ROOT, 'assets', 'subagents', `${name}.md`), 'utf8');
+    const deployed = fs.readFileSync(file('data dir', 'library', 'subagents', `${name}.md`), 'utf8');
+    assert.equal(deployed, source, `${name} Markdown 应与项目模板一致`);
+    assert.equal(library.subagents.find((agent) => agent.name === name).fileHash,
+      createHash('sha256').update(source).digest('hex'));
+  }
+  const hooks = JSON.parse(fs.readFileSync(file('.gemini', 'config', 'hooks.json'), 'utf8'));
+  assert.equal(hooks['harness-codex-report']?.PreInvocation?.length, 1);
+});
+
 test('库配置没有待同步变更时仅剩 Markdown 仍会触发 TOML 同步', (context) => {
   const { file, success } = installation(context);
   success('deploy');
