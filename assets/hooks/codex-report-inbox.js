@@ -6,8 +6,14 @@ const os = require('os');
 const path = require('path');
 
 const MAX_MESSAGES_PER_READ = 8;
-const HARNESS_SKILL_RE = /(?:^|\s)\/(?:harness-auto|postmortem|doc-garden)(?=\s|$|[：:，,])/i;
+const HARNESS_SKILL_RE = /^(?:请用\s*)?`?\/(?:harness-auto|postmortem|doc-garden)`?(?=\s|$|[：:，,])/i;
 const CURSOR_LOCK_STALE_MS = 15 * 1000;
+
+function normalizeWorkspaceKey(workspace) {
+  if (!workspace) return '';
+  const resolved = path.resolve(workspace).replace(/\\/g, '/');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
 
 function readPayload() {
   try {
@@ -67,22 +73,30 @@ function readNewMessages(eventsPath, cursorPath, payload) {
     let cursorState = {};
     try { cursorState = JSON.parse(fs.readFileSync(cursorPath, 'utf8')); } catch {}
     const lines = fs.readFileSync(eventsPath, 'utf8').split(/\r?\n/).filter(Boolean);
-    let start = Number.isInteger(cursorState[conversationId]) && cursorState[conversationId] >= 0 ? cursorState[conversationId] : 0;
+    const workspace = String(payload.cwd || payload.workspace || payload.workspacePaths?.[0] || '').trim();
+    const workspaceKey = normalizeWorkspaceKey(workspace);
+    const taskId = String(payload.taskId || payload.task_id || '').trim();
+    const cursorKey = [conversationId, workspaceKey, taskId].join('|');
+    const legacyCursor = cursorState[conversationId];
+    const scopedCursor = cursorState[cursorKey];
+    let start = Number.isInteger(scopedCursor) && scopedCursor >= 0
+      ? scopedCursor
+      : (workspaceKey || taskId) && Number.isInteger(legacyCursor) && legacyCursor >= 0
+        ? legacyCursor
+        : 0;
     if (start > lines.length) start = 0;
     const messages = [];
     let nextCursor = start;
-    const workspace = String(payload.cwd || payload.workspace || payload.workspacePaths?.[0] || '').trim();
-    const taskId = String(payload.taskId || payload.task_id || '').trim();
     for (let index = start; index < lines.length && messages.length < MAX_MESSAGES_PER_READ; index++) {
       let item;
       try { item = JSON.parse(lines[index]); } catch { nextCursor = index + 1; continue; }
       nextCursor = index + 1;
-      if (workspace && (!item.workspace || path.resolve(item.workspace).toLowerCase() !== path.resolve(workspace).toLowerCase())) continue;
+      if (workspace && (!item.workspace || normalizeWorkspaceKey(item.workspace) !== workspaceKey)) continue;
       if (taskId && (!item.task_id || item.task_id !== taskId)) continue;
       if (item.message) messages.push(item.message);
     }
     if (nextCursor !== start) {
-      cursorState[conversationId] = nextCursor;
+      cursorState[cursorKey] = nextCursor;
       fs.mkdirSync(path.dirname(cursorPath), { recursive: true });
       writeCursorAtomically(cursorPath, cursorState);
     }

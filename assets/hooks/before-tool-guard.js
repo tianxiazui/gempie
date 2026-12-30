@@ -226,12 +226,16 @@ function currentSkill(payload) {
 
 function requiresHarness(segment, skill) {
   if (skill === 'harness-auto') return false;
-  const text = segment.replace(/[\x60'"]/g, '');
-  if (!/(?:^|[\s\\/(&])node(?:\.exe)?\s/i.test(text)) return false;
+  const rawText = String(segment || '');
+  const text = rawText.replace(/[\x60'"]/g, '');
+  const hasNode = /(?:^|[\s\\/(&])node(?:\.exe)?\s/i.test(text);
+  const hasAlternateRunner = /(?:^|[\s\\/(&])(?:npx|bun|deno|tsx)(?:\.cmd|\.exe)?\s/i.test(text) || /(?:^|[\s\\/(&])npm\s+exec(?:\s|$)/i.test(text);
+  if (!hasNode && !hasAlternateRunner) return false;
   if (/^(?:\S*[\\/])?node(?:\.exe)?\s+(?:--check|-c)\s/i.test(text)) return false;
-  for (const match of text.matchAll(/(?:^|[\s\\/])(codex-worker|handoff|run-verify|audit-digest)\.mjs(?=\s|$|[)])/gi)) {
-    const script = match[1].toLowerCase();
-    const args = text.slice(match.index + match[0].length).trim();
+  const managedPattern = /(?:^|[\s\\/'"`[(,])((?:codex-worker|handoff|run-verify|audit-digest)(?:\.mjs)?)(?=$|[\s\\/'"`\]),;:+])/gi;
+  for (const match of rawText.matchAll(managedPattern)) {
+    const script = match[1].replace(/\.mjs$/i, '').toLowerCase();
+    const args = rawText.slice(match.index + match[0].length).replace(/[\x60'"]/g, '').trim();
     const action = args.split(/\s/)[0];
     if (script === 'codex-worker') {
       if (['stats', 'probe', 'help'].includes(action) || (action === 'agents' && !args.includes('--fix'))) continue;
@@ -240,6 +244,7 @@ function requiresHarness(segment, skill) {
     if (script === 'audit-digest' && ['postmortem', 'doc-garden'].includes(skill)) continue;
     return true;
   }
+  if (/node(?:\.exe)?\s+(?:-e|--eval|--print|-p)\b/i.test(text) && /(?:handoff|codex-worker|run-verify|audit-digest)/i.test(rawText)) return true;
   return false;
 }
 
@@ -334,11 +339,21 @@ function main() {
     try {
       payload = JSON.parse(raw);
     } catch {
-      payload = {};
+      const reason = '[BeforeTool Guard 拦截] Hook 输入不是合法 JSON，拒绝执行命令。';
+      if (isCli) {
+        process.stderr.write(reason + '\n');
+        process.exit(2);
+      }
+      process.stdout.write(JSON.stringify({ decision: 'deny', reason }));
+      return;
     }
   } else if (isCli && process.argv.length > 3) {
     const cmdArg = process.argv.slice(2).filter((a) => a !== '--cli').join(' ');
     payload = { toolCall: { name: 'run_command', args: { CommandLine: cmdArg } } };
+  } else if (!isCli) {
+    const reason = '[BeforeTool Guard 拦截] Hook 缺少输入，拒绝执行命令。';
+    process.stdout.write(JSON.stringify({ decision: 'deny', reason }));
+    return;
   }
 
   const res = checkPayload(payload, !isCli);
@@ -373,9 +388,9 @@ if (require.main === module) {
     main();
   } catch {
     if (process.argv.includes('--cli')) {
-      process.exit(0);
+      process.exit(2);
     }
-    process.stdout.write(JSON.stringify({ decision: 'allow' }));
+    process.stdout.write(JSON.stringify({ decision: 'deny', reason: '[BeforeTool Guard 拦截] Hook 执行异常，拒绝执行命令。' }));
   }
 }
 

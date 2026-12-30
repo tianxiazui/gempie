@@ -286,7 +286,11 @@ export function parseCliArgs(argv, { booleanFlags = new Set(), arrayFlags = new 
     const key = eq >= 0 ? token.slice(2, eq) : token.slice(2);
     if (eq >= 0) {
       const val = token.slice(eq + 1);
-      if (arrayFlags.has(key)) flags[key].push(val);
+      if (booleanFlags.has(key)) {
+        if (/^true$/i.test(val)) flags[key] = true;
+        else if (/^false$/i.test(val)) flags[key] = false;
+        else fail('INVALID_BOOLEAN_FLAG', `布尔参数 --${key} 只接受 true 或 false。`, { value: val }, 2);
+      } else if (arrayFlags.has(key)) flags[key].push(val);
       else flags[key] = val;
       continue;
     }
@@ -405,10 +409,6 @@ export function parseTomlTable(text) {
     entries: root,
     layout,
   };
-}
-
-export function parseTomlStrings(text) {
-  return parseTomlTable(text).getField;
 }
 
 export function parseCodexAgentToml(text) {

@@ -461,6 +461,10 @@ async function cmdScopeAdd(flags) {
 async function cmdReject(flags) {
   const reason = typeof flags.reason === 'string' ? flags.reason.trim() : '';
   if (!reason) fail('MISSING_REASON', 'reject 命令必须提供 --reason <打回原因与整改要求>。');
+  const requestedRoute = typeof flags.route === 'string' && flags.route.trim() ? flags.route.trim() : 'IMPL_FIX';
+  if (!VALID_ROUTES.has(requestedRoute) || requestedRoute === 'PENDING') {
+    fail('INVALID_ROUTE', `不支持的裁判路由: ${requestedRoute}`);
+  }
   const { task } = resolveTask(flags, 'accept');
   const result = await withKernelLock(path.join(LOGS_DIR, `${task.task_id}.state.lock`), async () => {
     const now = new Date().toISOString();
@@ -468,7 +472,7 @@ async function cmdReject(flags) {
     const rawState = readJsonSafe(task.state_path, null);
     if (!rawState || typeof rawState !== 'object') fail('STATE_READ_FAILED', `状态文件不存在或损坏: ${task.state_path}`, { task_id: task.task_id });
     writeUtf8(task.plan_path, `${existingPlan.replace(/\s*$/, '')}\n\n## 验收打回整改项 (${now})\n- ${reason}\n`);
-    rawState.route_decision = 'IMPL_FIX'; rawState.rejection_reason = reason; rawState.updated_at = now;
+    rawState.route_decision = requestedRoute; rawState.rejection_reason = reason; rawState.updated_at = now;
     rawState.phase = Number(rawState.attempt) >= MAX_TASK_ATTEMPTS ? 'BLOCKED' : 'FIX_REQUIRED';
     writeJson(task.state_path, rawState);
     await withIndexLock(() => {
@@ -551,28 +555,34 @@ export async function archiveTaskCore({ task, dir } = {}) {
   if (!res.ok) return { ok: false, code: res.code, message: res.message, exit_code: res.exitCode || 1 };
   const t = res.task;
   return await withKernelLock(path.join(LOGS_DIR, `${t.task_id}.state.lock`), async () => {
-  const acceptance = collectAcceptanceGateLib(t, { includeGit: true, runtimeDir: RUNTIME_DIR });
+  const liveRes = resolveTaskCoreLib({ task: t.task_id, role: 'accept', paths: getHarnessPaths(), kitRoot: KIT_ROOT });
+  if (!liveRes.ok) return { ok: false, code: liveRes.code, message: liveRes.message, task_id: t.task_id, exit_code: liveRes.exitCode || 1 };
+  const liveTask = liveRes.task;
+  if (!['EXEC', 'READY_FOR_ACCEPT'].includes(liveTask.phase)) {
+    return { ok: false, code: 'ARCHIVE_GATE_BLOCKED', message: '任务阶段已变化，拒绝使用过期任务快照归档。', task_id: liveTask.task_id, phase: liveTask.phase, blockers: ['TASK_PHASE_INVALID'], exit_code: 2 };
+  }
+  const acceptance = collectAcceptanceGateLib(liveTask, { includeGit: true, runtimeDir: RUNTIME_DIR });
   const { _meta: _vMeta, ...publicVerify } = acceptance.verify;
   const { _meta: _jMeta, ...publicJudge } = acceptance.judge;
   if (!acceptance.ok) {
-    return { ok: false, code: 'ARCHIVE_GATE_BLOCKED', message: '归档前置证据不完整，任务仍需执行、验证或裁判。', task_id: t.task_id, phase: t.phase, blockers: acceptance.blockers, verify: publicVerify, judge: publicJudge, exit_code: 2 };
+    return { ok: false, code: 'ARCHIVE_GATE_BLOCKED', message: '归档前置证据不完整，任务仍需执行、验证或裁判。', task_id: liveTask.task_id, phase: liveTask.phase, blockers: acceptance.blockers, verify: publicVerify, judge: publicJudge, exit_code: 2 };
   }
   const now = new Date().toISOString();
-  const rawState = readJsonSafe(t.state_path, null);
-  if (!rawState || typeof rawState !== 'object') return { ok: false, code: 'STATE_READ_FAILED', message: `状态文件不存在或损坏: ${t.state_path}`, task_id: t.task_id, exit_code: 1 };
+  const rawState = readJsonSafe(liveTask.state_path, null);
+  if (!rawState || typeof rawState !== 'object') return { ok: false, code: 'STATE_READ_FAILED', message: `状态文件不存在或损坏: ${liveTask.state_path}`, task_id: liveTask.task_id, exit_code: 1 };
   ensureDir(ARCHIVE_DIR);
   const stamp = formatCompactTimestamp();
-  let dstPlan = path.join(ARCHIVE_DIR, `${t.task_id}.${stamp}.md`), dstState = path.join(ARCHIVE_DIR, `${t.task_id}.${stamp}.state.json`);
+  let dstPlan = path.join(ARCHIVE_DIR, `${liveTask.task_id}.${stamp}.md`), dstState = path.join(ARCHIVE_DIR, `${liveTask.task_id}.${stamp}.state.json`);
   if (fs.existsSync(dstPlan) || fs.existsSync(dstState)) {
-    dstPlan = path.join(ARCHIVE_DIR, `${t.task_id}.${stamp}.md`); dstState = path.join(ARCHIVE_DIR, `${t.task_id}.${stamp}.state.json`);
+    dstPlan = path.join(ARCHIVE_DIR, `${liveTask.task_id}.${stamp}.md`); dstState = path.join(ARCHIVE_DIR, `${liveTask.task_id}.${stamp}.state.json`);
     let seq = 2;
     while (fs.existsSync(dstPlan) || fs.existsSync(dstState)) {
-      dstPlan = path.join(ARCHIVE_DIR, `${t.task_id}.${stamp}.${seq}.md`); dstState = path.join(ARCHIVE_DIR, `${t.task_id}.${stamp}.${seq}.state.json`); seq++;
+      dstPlan = path.join(ARCHIVE_DIR, `${liveTask.task_id}.${stamp}.${seq}.md`); dstState = path.join(ARCHIVE_DIR, `${liveTask.task_id}.${stamp}.${seq}.state.json`); seq++;
     }
   }
   const archivedBaseline = dstState.replace(/\.state\.json$/, '.baseline.json');
-  const cleanedArtifacts = cleanupTaskDerivedArtifacts(t.task_id);
-  fs.copyFileSync(t.baseline_path, archivedBaseline);
+  const cleanedArtifacts = cleanupTaskDerivedArtifacts(liveTask.task_id);
+  fs.copyFileSync(liveTask.baseline_path, archivedBaseline);
   rawState.phase = 'ACCEPTED'; rawState.route_decision = 'PASS'; rawState.archived_at = now; rawState.updated_at = now;
   rawState.artifacts = { ...(rawState.artifacts || {}), plan: dstPlan, baseline: archivedBaseline };
   rawState.acceptance_evidence = {
@@ -580,25 +590,29 @@ export async function archiveTaskCore({ task, dir } = {}) {
     verify_log_sha256: acceptance.verify._meta.sha256, judge_report_sha256: acceptance.judge._meta.sha256,
     verify_last_exit_code: acceptance.verify.last_exit_code, judge_decision: acceptance.judge.decision, judge_scores: acceptance.judge.scores,
   };
-  writeJson(t.state_path, rawState);
-  if (fs.existsSync(t.plan_path)) moveFileSafe(t.plan_path, dstPlan);
-  if (fs.existsSync(t.state_path)) moveFileSafe(t.state_path, dstState);
-  if (normalizeDirKey(t.baseline_path) === normalizeDirKey(path.join(LOGS_DIR, `${t.task_id}-baseline.json`))) fs.unlinkSync(t.baseline_path);
+  writeJson(liveTask.state_path, rawState);
+  if (fs.existsSync(liveTask.plan_path)) moveFileSafe(liveTask.plan_path, dstPlan);
+  if (fs.existsSync(liveTask.state_path)) moveFileSafe(liveTask.state_path, dstState);
+  if (normalizeDirKey(liveTask.baseline_path) === normalizeDirKey(path.join(LOGS_DIR, `${liveTask.task_id}-baseline.json`))) fs.unlinkSync(liveTask.baseline_path);
 
-  const remaining = scanActiveTasks().filter((x) => x.phase !== 'ACCEPTED');
-  const index = loadIndex();
-  for (const [k, v] of Object.entries(index.byWorkspace)) {
-    if (v === t.task_id) {
-      const replacement = remaining.find((x) => x.workspace_key === k);
-      if (replacement) index.byWorkspace[k] = replacement.task_id; else delete index.byWorkspace[k];
+  let nextLatestTaskId = null;
+  await withIndexLock(() => {
+    const remaining = scanActiveTasks().filter((x) => x.phase !== 'ACCEPTED');
+    const index = loadIndex();
+    for (const [k, v] of Object.entries(index.byWorkspace)) {
+      if (v === liveTask.task_id) {
+        const replacement = remaining.find((x) => x.workspace_key === k);
+        if (replacement) index.byWorkspace[k] = replacement.task_id; else delete index.byWorkspace[k];
+      }
     }
-  }
-  if (index.latestTaskId === t.task_id) index.latestTaskId = remaining.length > 0 ? remaining[0].task_id : null;
-  await withIndexLock(() => saveIndex(index));
-  const recentArchivedCount = countRecentArchived(t.workspace_key);
+    if (index.latestTaskId === liveTask.task_id) index.latestTaskId = remaining.length > 0 ? remaining[0].task_id : null;
+    nextLatestTaskId = index.latestTaskId;
+    saveIndex(index);
+  });
+  const recentArchivedCount = countRecentArchived(liveTask.workspace_key);
   return {
-    ok: true, action: 'archive', task_id: t.task_id, phase: 'ACCEPTED', archived_plan: dstPlan, archived_state: dstState,
-    archived_baseline: archivedBaseline, next_latest_task_id: index.latestTaskId, cleaned_baseline: false,
+    ok: true, action: 'archive', task_id: liveTask.task_id, phase: 'ACCEPTED', archived_plan: dstPlan, archived_state: dstState,
+    archived_baseline: archivedBaseline, next_latest_task_id: nextLatestTaskId, cleaned_baseline: false,
     cleaned_artifacts: cleanedArtifacts, recent_archived_count: recentArchivedCount,
     session_switch_hint: recentArchivedCount >= 2 ? `当前工作区近 24 小时已连续归档 ${recentArchivedCount} 个任务，建议新开干净会话或执行 /compact 以防上下文膨胀。` : '',
     exit_code: 0,

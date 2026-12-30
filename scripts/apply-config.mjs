@@ -64,7 +64,7 @@ function parseArgs(argv) {
       args.mode = val;
     } else if (token === '--force') args.force = true;
     else if (token === '--skip-rg') args.skipRg = true;
-    else throw new Error(`未知参数: ${token}，仅支持 --mode backup|deploy|restore、--force、--with-daily-sidecar、--skip-rg`);
+    else throw new Error(`未知参数: ${token}，仅支持 --mode backup|deploy|restore、--force、--skip-rg`);
   }
   return args;
 }
@@ -687,7 +687,24 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   libJson.skills = Array.from(skillMap.values());
   const subagentMap = new Map((Array.isArray(libJson.subagents) ? libJson.subagents : []).filter((s) => s?.name).map((s) => [s.name, s]));
   for (const name of RETIRED_SUBAGENTS) subagentMap.delete(name);
-  for (const e of subagentEntries) subagentMap.set(e.name, e);
+  for (const e of subagentEntries) {
+    const previous = subagentMap.get(e.name) || {};
+    const previousModel = typeof previous.model === 'string' && previous.model.trim() && !CLAUDE_MODEL_RE.test(previous.model)
+      ? previous.model.trim()
+      : '';
+    const merged = {
+      ...previous,
+      ...e,
+    };
+    const effectiveModel = e.model || previousModel;
+    if (effectiveModel) merged.model = effectiveModel;
+    else delete merged.model;
+    subagentMap.set(e.name, merged);
+  }
+  const effectiveSubagentEntries = subagentEntries.map((entry) => {
+    const merged = subagentMap.get(entry.name) || entry;
+    return merged.model && !CLAUDE_MODEL_RE.test(merged.model) && !entry.model ? { ...entry, model: merged.model } : entry;
+  });
   libJson.subagents = Array.from(subagentMap.values());
   const remainingCmds = (Array.isArray(libJson.commands) ? libJson.commands : []).filter((c) => !c || !retiredManagedCommands.has(c.name));
   if (remainingCmds.length) libJson.commands = remainingCmds; else delete libJson.commands;
@@ -712,7 +729,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   });
   libJson.env = Array.from(envMap.values());
 
-  const managedNames = new Set([...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...ALL_SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
+  const managedNames = new Set([...effectiveSubagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS, ...ALL_SKILL_NAMES, 'harness-session-start', 'harness-before-tool', 'harness-after-tool', 'harness-redlines', 'CI', 'NO_COLOR', 'PAGER', 'GEMPIE_MAX_CONCURRENT', 'MAGPIE_HARNESS_MAX_CONCURRENT']);
   if (libJson.applied?.claude && typeof libJson.applied.claude === 'object') {
     for (const [secKey, sec] of Object.entries(libJson.applied.claude)) {
       if (Array.isArray(sec)) {
@@ -723,12 +740,12 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
   }
   const codexAgentsDir = path.join(HOME, '.codex', 'agents');
   await inspectCodexAgentModels(codexAgentsDir);
-  await reconcileAppliedCodexSubagents(libJson, codexAgentsDir, subagentEntries);
+  await reconcileAppliedCodexSubagents(libJson, codexAgentsDir, effectiveSubagentEntries);
 
   const libraryChanged = !prevLibState.exists || !isLibrarySemanticallyEqual(prevLibJson, libJson);
   if (libraryChanged) { await atomicWrite(libJsonPath, JSON.stringify(libJson, null, 2)); console.log(`[Deploy] 已更新 Magpie library.json: ${libJsonPath}`); }
   const codexHooksPath = path.join(HOME, '.codex', 'hooks.json');
-  const missingAgents = subagentEntries.some(({ name }) => !isExistingFile(path.join(codexAgentsDir, `${name}.toml`)));
+  const missingAgents = effectiveSubagentEntries.some(({ name }) => !isExistingFile(path.join(codexAgentsDir, `${name}.toml`)));
   const [hasCodexAgentsMd, hasCodexHooks] = await Promise.all([
     pathExists(path.join(HOME, '.codex', 'AGENTS.md')),
     pathExists(codexHooksPath),
@@ -747,10 +764,10 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
       removePathIfPresent(path.join(codexAgentsDir, `${name}.md`)),
     ]),
   )).some(Boolean);
-  const modelsChanged = await restoreMissingCodexAgentModels(codexAgentsDir, subagentEntries);
+  const modelsChanged = await restoreMissingCodexAgentModels(codexAgentsDir, effectiveSubagentEntries);
   if (shouldSync || magpieAssetsChanged || modelsChanged || retiredCodexRemoved) {
     const postLib = (await pathExists(libJsonPath)) ? JSON.parse(await readUtf8(libJsonPath)) : structuredClone(libJson);
-    if (await reconcileAppliedCodexSubagents(postLib, codexAgentsDir, subagentEntries)) await atomicWrite(libJsonPath, JSON.stringify(postLib, null, 2));
+    if (await reconcileAppliedCodexSubagents(postLib, codexAgentsDir, effectiveSubagentEntries)) await atomicWrite(libJsonPath, JSON.stringify(postLib, null, 2));
   }
   ensureCodexHooksMatcher(codexHooksPath);
   await ensureCodexShellEnvConcurrency(codexConfigPath);
@@ -767,7 +784,7 @@ async function applyDeployment(magpieExe, magpieDir, options, snapshotDir) {
       await replaceDirectory(path.join(KIT_ROOT, 'assets', 'skills', name), target);
     })),
     ...RETIRED_SKILLS.map((name) => removePathIfPresent(path.join(HOME, '.codex', 'skills', name))),
-    cleanupLegacyClaudeArtifacts(HOME, [...subagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS], path.join(snapshotDir, 'claude-managed')),
+    cleanupLegacyClaudeArtifacts(HOME, [...effectiveSubagentEntries.map((e) => e.name), ...RETIRED_SUBAGENTS], path.join(snapshotDir, 'claude-managed')),
   ]);
   if (!options.skipRg && process.env.GEMPIE_SKIP_RG !== '1') {
     await ensureRipgrep({ controlRoot: CONTROL_ROOT, homeDir: HOME, env: process.env, warn: console.log });

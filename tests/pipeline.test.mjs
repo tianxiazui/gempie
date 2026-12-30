@@ -111,6 +111,16 @@ test('混合范围的完整评审统一使用 code-reviewer 并采用 high 思�
   assert.match(JSON.stringify(judgeRequests[0].input), /本次评审模式：L2 深度评审/);
 });
 
+test('DAG 归一化后的 Scope 注入 Worker Prompt，覆盖规格中的旧 Scope', async (context) => {
+  const { run, specs, root } = await fixture(context);
+  const dag = path.join(root, 'scope-override-dag.json');
+  writeFile(dag, JSON.stringify({ nodes: [{ id: 'scope-override', spec: specs[0], scope: ['Beta.js'] }] }));
+  const result = await run('pipeline', '--dag', dag, '--dry-run');
+  const prompt = result.workers[0].prompt_input;
+  assert.match(prompt, /\[最终执行 Scope\][\s\S]*Beta\.js[\s\S]*\[\/最终执行 Scope\]/);
+  assert.doesNotMatch(prompt, /\[最终执行 Scope\][\s\S]*Alpha\.js/);
+});
+
 test('流水线裁判额度耗尽后阻塞任务且不启动裁判', async (context) => {
   const { env, state, run, calls, specs } = await fixture(context);
   const file = path.join(env.GEMPIE_HOME, 'runtime', 'judge-budgets', judgeBudgetId(state()) + '.json');
@@ -253,6 +263,43 @@ test('六批施工共用一轮，裁判拒绝后重新评审并归档', async (c
   const rows = fs.readFileSync(path.join(root, 'control/runtime/logs/telemetry.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
   assert.deepEqual(rows.filter((row) => row.action === 'judge').map((row) => [row.exit_code, row.judge_passed]), [[0, false], [0, true]]);
   assert.ok(rows.filter((row) => row.action === 'parallel').every((row) => !Object.hasOwn(row, 'judge_passed')));
+});
+
+test('pipeline beginAttempt 携带期望阶段，竞态打回不会被重新推进为 EXEC', async (context) => {
+  const { root, state, specs, env } = await fixture(context);
+  const child = runNode('--input-type=module', [], {
+    cwd: KIT_ROOT,
+    env,
+    input: `
+      import { execFileSync } from 'node:child_process';
+      import fs from 'node:fs';
+      import { runPipelineCore } from './scripts/dag-scheduler.mjs';
+      import { resolveTaskCore } from './scripts/harness-lib.mjs';
+      const id = ${JSON.stringify(state().task_id)};
+      const { task } = resolveTaskCore({ task: id });
+      try {
+        await runPipelineCore({
+          task,
+          tier: 'L2',
+          dag: { nodes: [{ id: 'race', spec: ${JSON.stringify(specs[0])}, scope: ['Alpha.js'] }] },
+          concurrencyCfg: { max_concurrent: 1, channel: 'exec' },
+          resolveWorkerFn: ({ specFile, scope_entries }) => {
+            execFileSync(process.execPath, ['scripts/handoff.mjs', 'reject', '--task', id, '--reason', '并发打回'], { env: process.env });
+            return { id: 'race', label: 'W1', agent_preset: { name: 'fast-coder' }, spec_file: specFile, scope_entries, logical_sandbox: 'workspace-write', sandbox: 'workspace-write', deps: [], prompt_input: 'race', model_for_cli: 'auto/gpt-6.3-astra', effective_model: 'auto/gpt-6.3-astra', effective_effort: 'medium', effective_subagent_effort: 'medium' };
+          },
+          runVerifyFn: () => ({ ok: true, exit_code: 0 }),
+          judgeTier: 'skip',
+        });
+      } catch (error) {
+        console.log(JSON.stringify({ workflowCode: error.workflowCode, phase: JSON.parse(fs.readFileSync(task.state_path, 'utf8')).phase }));
+      }
+    `,
+  });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  const result = JSON.parse(child.stdout.trim().split(/\r?\n/).at(-1));
+  assert.equal(result.workflowCode, 'STALE_TASK_ATTEMPT');
+  assert.equal(result.phase, 'FIX_REQUIRED');
+  assert.equal(state().phase, 'FIX_REQUIRED');
 });
 
 test('显式 DAG 的前置任务失败时跳过下游节点和验收', async (context) => {
@@ -650,4 +697,32 @@ test('同一任务并发裁判返回 JUDGE_IN_PROGRESS 时保持 EXEC，获锁�
   const archived = JSON.parse(fs.readFileSync(accepted.archive.archived_state, 'utf8'));
   assert.equal(archived.phase, 'ACCEPTED');
   assert.ok(fs.existsSync(accepted.archive.archived_baseline));
+});
+
+test('粗拆文件裁决为 reject 或 ask 时阻断流水线派发，adopt/adapt/代码块引用正常放行', async (context) => {
+  const { run, dag, root, calls } = await fixture(context);
+  const rejectPlan = path.join(root, 'coarse-reject.md');
+  fs.writeFileSync(rejectPlan, '# 一级粗拆\n\n- **Verdict:** reject（实测基线未达门槛）\n\n## 依据\n已证伪。\n', 'utf8');
+  const rejected = await run('pipeline', '--dag', dag, '--coarse-plan', rejectPlan, '--dry-run');
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  assert.equal(rejected.code, 'COARSE_PLAN_NOT_ADOPTED');
+  assert.equal(rejected.verdict, 'reject');
+
+  const askPlan = path.join(root, 'coarse-ask.md');
+  fs.writeFileSync(askPlan, '# 一级粗拆\n裁决：ask\n需要人工拍板风险偏好。\n', 'utf8');
+  const asked = await run('pipeline', '--dag', dag, '--coarse-plan', askPlan, '--dry-run');
+  assert.equal(asked.ok, false, JSON.stringify(asked));
+  assert.equal(asked.code, 'COARSE_PLAN_NOT_ADOPTED');
+  assert.equal(asked.verdict, 'ask');
+
+  const adaptPlan = path.join(root, 'coarse-adapt.md');
+  fs.writeFileSync(adaptPlan, '# 一级粗拆\nVerdict: adapt\n调整边界后进入施工。\n', 'utf8');
+  const adapted = await run('pipeline', '--dag', dag, '--coarse-plan', adaptPlan, '--dry-run');
+  assert.equal(adapted.ok, true, JSON.stringify(adapted));
+
+  const fencedPlan = path.join(root, 'coarse-fenced.md');
+  fs.writeFileSync(fencedPlan, '# 一级粗拆\n```md\nVerdict: reject\n```\n常规任务未设置顶部裁决。\n', 'utf8');
+  const fenced = await run('pipeline', '--dag', dag, '--coarse-plan', fencedPlan, '--dry-run');
+  assert.equal(fenced.ok, true, JSON.stringify(fenced));
+  assert.equal(calls.length, 0);
 });

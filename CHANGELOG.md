@@ -1,5 +1,32 @@
 # 修改记录
 
+## v1.3.5（2026 年 12 月 30 日）
+
+本版以 `b90f3e8` (`v1.3.4`) 为基础，发布包为 `Gempie-20261230.zip`。
+
+### 前置实证证伪门禁与子代理提示词精简
+
+- `assets/skills/harness-auto/SKILL.md`、`assets/instructions/codex-instructions.md` 与 `assets/subagents/file-searcher.md` 融入高风险/假设驱动需求的前置低成本证伪阶梯与四选一唯一裁决（`Verdict: adopt | adapt | reject | ask`），低成本可逆小改自动豁免。
+- `scripts/codex-worker.mjs` 新增 `parseCoarsePlanVerdict` 与 `loadCoarsePlanText`：在 `pipeline` 与施工入口加载 `--coarse-plan` 时扫描顶部裁决，遇到 `reject` 或 `ask` 直接阻断派发并返回 `COARSE_PLAN_NOT_ADOPTED`（退出码 `2`），只读 `research`、常规无裁决粗拆与代码块引用均正常放行。
+- 按第一性原理、奥卡姆剃刀、消融实验、金字塔原理与交叉验证标准精简重构 `file-searcher.md`、`fast-coder.md`、`dev-worker.md`、`code-reviewer.md` 四个子代理提示词（总体积由 `13,104 B / 122 行` 降至 `5,549 B / 54 行`，缩减 `57.7%`），完整保留 YAML frontmatter 与裁判四维输出契约。
+
+### Hook 安全加固与实时回报游标隔离
+
+- `assets/hooks/before-tool-guard.js` 强化 fail-closed 策略（输入缺失、非法 JSON 或执行异常一律拒绝），并扩展拦截通过 `npx`/`bun`/`deno`/`tsx`/`npm exec` 及 `node -e/--eval/-p` 绕过授权调用受管脚本的行为。
+- `assets/hooks/codex-report-inbox.js` 收紧显式技能匹配至消息开头，游标键按 `[conversationId, workspaceKey, taskId]` 维度隔离，防止跨工作区或跨任务串读游标。
+
+### 并发状态一致性、预取安全与执行器健壮性
+
+- `scripts/dag-scheduler.mjs` 新增 `normalizeDagScopeEntries` 校验节点 Scope 不越出工作区（`OUT_OF_SCOPE_SCOPE_ENTRY`）；`beginAttempt` 携带 `expected-phase` 与 `expected-token` 防止并发竞态回写。
+- `scripts/handoff.mjs` `archiveTaskCore` 在内核锁内重读实时任务状态并原子更新活动索引，拒绝使用过期快照归档；`cmdReject` 支持 `--route` 路由校验。
+- `scripts/worker-runtime.mjs` 宿主预取跳过敏感路径（`isSensitiveReviewPath`）；`runCodexStreaming` 仅在非成功完成时将 429 归类为限流退出码 `75`；`selectExecutionChannel` 在缺少原生 `WebSocket` 时显式报错 `WEBSOCKET_UNAVAILABLE` 或在 `auto` 模式下自动降级 `exec`。
+- `scripts/run-verify.mjs` 对单步验证输出施加 `2 MiB` 上限与 `STEP_OUTPUT_TRUNCATED` 截断保护；`scripts/apply-config.mjs` 合并受管子代理时保留既有自定义有效模型；清理 `verify.ps1`、`apply-config.mjs`、`harness-lib.mjs`、`pre-judge-check.mjs` 与 `REFERENCE.md` 中的已退役参数、旧入口描述及未使用导出别名。
+
+### 回归验证
+
+- 扩展 `tests/pipeline.test.mjs`、`tests/worker-core.test.mjs`、`tests/handoff.test.mjs`、`tests/hooks.test.mjs`、`tests/harness-report.test.mjs`、`tests/deployment.test.mjs`、`tests/concurrency-and-dag.test.mjs` 与 `tests/verify-runner.test.mjs`。
+- 本机 `deploy.ps1` 部署退出码 `0`；全量 `verify.ps1` 自检通过 `32/32` 项，12 个测试文件 `197/197` 用例通过（`fail 0`、`skipped 0`），`git diff --check` 通过。
+
 ## v1.3.4（2026 年 12 月 25 日）
 
 本版以 `d95ca1d` (`v1.3.3`) 为基础，发布包为 `Gempie-20261225.zip`。

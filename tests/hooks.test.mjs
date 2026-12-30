@@ -16,7 +16,7 @@ function runHook(script, payload, { cwd = KIT_ROOT, env = {}, cli = true } = {})
       cwd,
       env: childEnv,
       timeout: 12000,
-      input: JSON.stringify(payload),
+      input: typeof payload === 'string' ? payload : JSON.stringify(payload),
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -26,6 +26,16 @@ function runHook(script, payload, { cwd = KIT_ROOT, env = {}, cli = true } = {})
     return { code: err.status ?? 1, stdout: err.stdout || '', stderr: err.stderr || '' };
   }
 }
+
+test('before-tool-guard 输入损坏或 Hook 异常时拒绝执行，不再 fail-open', () => {
+  for (const [input, reason] of [['{', /合法 JSON/], ['', /缺少输入/]]) {
+    const result = runHook(BEFORE_GUARD, input, { cli: false });
+    assert.equal(result.code, 0);
+    const decision = JSON.parse(result.stdout);
+    assert.equal(decision.decision, 'deny');
+    assert.match(decision.reason, reason);
+  }
+});
 
 test('反重力逐次验证当前输入，不继承同会话历史授权或压缩摘要', () => {
   const gate = 'node "C:\\Users\\demo\\.gempie\\scripts\\codex-worker.mjs" gate --task imageweb';
@@ -55,6 +65,24 @@ test('反重力逐次验证当前输入，不继承同会话历史授权或压�
   assert.equal(decision('查询', 'node --check scripts/codex-worker.mjs'), 'allow');
   assert.equal(decision('查询', 'node app.js'), 'allow');
   assert.equal(decision('/harness-auto', 'git reset --hard HEAD'), 'deny');
+});
+
+test('before-tool-guard: 包装运行器与 node -e 仍受单次授权约束', () => {
+  const commands = [
+    'npx codex-worker pipeline --task x',
+    'bun scripts/handoff.mjs archive --task x',
+    'node -e "require(\'child_process\').execFileSync(process.execPath,[\'scripts/handoff.mjs\',\'archive\'])"',
+  ];
+  for (const command of commands) {
+    const result = runHook(BEFORE_GUARD, {
+      hookEventName: 'PreToolUse',
+      conversationId: 'current',
+      lastUserInput: '普通追问',
+      toolCall: { name: 'run_command', args: { CommandLine: command } },
+    }, { cli: false });
+    assert.equal(result.code, 0, command);
+    assert.equal(JSON.parse(result.stdout).decision, 'deny', command);
+  }
 });
 
 test('before-tool-guard: 拦截高危命令与删除测试断言', () => {

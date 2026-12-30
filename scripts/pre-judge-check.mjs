@@ -248,7 +248,11 @@ function collectVerifyLogIssues(inspectSnapshot, { requireVerifyLog = true } = {
         file: verifyPath,
         expected_verify_log_path: verifyPath,
         message: '缺少 verify_log 验证证据文件。',
-        hint: verifyPath ? `请运行 run-verify.mjs --out "${verifyPath}" 后重新预检。` : '请运行 run-verify.mjs 生成验证日志后重新预检。',
+        hint: inspectSnapshot.task?.task_id
+          ? `请运行 run-verify.mjs --task "${inspectSnapshot.task.task_id}" 后重新预检。`
+          : verifyPath
+            ? `请运行 run-verify.mjs --log "${verifyPath}" 后重新预检。`
+            : '请运行 run-verify.mjs 生成验证日志后重新预检。',
       });
     }
     return issues;
@@ -435,8 +439,6 @@ export async function runPreJudgeChecksAsync({ workspace, inspectSnapshot, toolc
     duration_ms: Math.round(performance.now() - started),
   };
 }
-
-export const runPreJudgeChecks = runPreJudgeChecksAsync;
 
 const isCliMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isCliMain) {

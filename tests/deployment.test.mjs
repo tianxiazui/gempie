@@ -410,6 +410,30 @@ test('部署移除 Magpie Antigravity Hook 注册并保持四个子代理模板�
   assert.equal(hooks['harness-codex-report']?.PreInvocation?.length, 1);
 });
 
+test('部署保留 Magpie 中现有模型并同步到四个 Codex 代理 TOML', (context) => {
+  const { file, success } = installation(context);
+  success('deploy');
+  const library = JSON.parse(fs.readFileSync(file('data dir', 'library.json'), 'utf8'));
+  for (const name of ['file-searcher', 'fast-coder', 'dev-worker', 'code-reviewer']) {
+    const model = library.subagents.find((agent) => agent.name === name)?.model;
+    assert.match(String(model), /^auto\//);
+    const toml = fs.readFileSync(file('.codex', 'agents', `${name}.toml`), 'utf8');
+    assert.match(toml, new RegExp(`^model\\s*=\\s*['"]${model.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}['"]`, 'm'));
+  }
+});
+
+test('部署不会把旧 Claude 模型重新写入 Codex 代理', (context) => {
+  const { file, success } = installation(context);
+  success('deploy');
+  const libraryPath = file('data dir', 'library.json');
+  const library = JSON.parse(fs.readFileSync(libraryPath, 'utf8'));
+  library.subagents = library.subagents.map((agent) => ({ ...agent, model: 'claude/legacy-model' }));
+  writeFile(libraryPath, JSON.stringify(library));
+  success('deploy');
+  const after = JSON.parse(fs.readFileSync(libraryPath, 'utf8'));
+  for (const agent of after.subagents) assert.doesNotMatch(String(agent.model || ''), /^claude\//i);
+});
+
 test('库配置没有待同步变更时仅剩 Markdown 仍会触发 TOML 同步', (context) => {
   const { file, success } = installation(context);
   success('deploy');

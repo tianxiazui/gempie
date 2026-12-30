@@ -29,7 +29,7 @@ import {
   shutdownActiveAppServers,
 } from '../scripts/worker-runtime.mjs';
 import { captureScopeDigestSnapshot, commitHardlinkOverlay, createHardlinkOverlay, executeWorkerPool, hasScopeSnapshotChanged } from '../scripts/dag-scheduler.mjs';
-import { MAX_JUDGE_CALLS, judgeBudgetId, extractJudgeBlockers, resolveConcurrencyConfig, resolveKernelLockEndpoint, splitJudgeReviewerSections } from '../scripts/harness-lib.mjs';
+import { MAX_JUDGE_CALLS, judgeBudgetId, extractJudgeBlockers, parseCliArgs, resolveConcurrencyConfig, resolveKernelLockEndpoint, splitJudgeReviewerSections } from '../scripts/harness-lib.mjs';
 
 const execFileAsync = promisify(execFile);
 const WORKER = path.join(KIT_ROOT, 'scripts', 'codex-worker.mjs');
@@ -54,6 +54,18 @@ test('禁止配置与请求 http 通道，resolveConcurrencyConfig 与 selectExe
   assert.throws(() => resolveConcurrencyConfig({ cliChannel: 'http', codexHome }), { workflowCode: 'INVALID_CHANNEL' });
   assert.throws(() => selectExecutionChannel({ channel: 'http' }), { workflowCode: 'INVALID_CHANNEL' });
   assert.throws(() => selectExecutionChannel({ channel: 'unknown' }), { workflowCode: 'INVALID_CHANNEL' });
+});
+
+test('WebSocket 不可用时 auto 选择 exec，显式 app-server 返回明确错误', () => {
+  const previous = globalThis.WebSocket;
+  try {
+    globalThis.WebSocket = undefined;
+    assert.equal(selectExecutionChannel({ channel: 'auto' }), 'exec');
+    assert.throws(() => selectExecutionChannel({ channel: 'app-server' }), { workflowCode: 'WEBSOCKET_UNAVAILABLE' });
+  } finally {
+    if (previous === undefined) delete globalThis.WebSocket;
+    else globalThis.WebSocket = previous;
+  }
 });
 
 test('仅绑定模型的只读角色从 Magpie 恢复正文，并保持只读', (context) => {
@@ -303,6 +315,24 @@ test('预取在读取前检查剩余字节和文件数量', (context) => {
     assert.equal(buildScopePrefetchContext(root, ['first.js', 'second.js'], options), '');
   }
   assert.deepEqual(reads.mock.calls.map(call => path.basename(call.arguments[0])), ['first.js', 'first.js']);
+});
+
+test('Scope 预取跳过敏感文件，避免把 .env 原文注入 Worker Prompt', (context) => {
+  const root = makeTempDir('mhk-prefetch-sensitive-');
+  context.after(() => rmTempDir(root));
+  writeFile(path.join(root, '.env'), 'API_KEY=super-secret\n');
+  writeFile(path.join(root, 'safe.js'), 'export const value = 1;\n');
+  const prefetched = buildScopePrefetchContext(root, ['.env', 'safe.js']);
+  assert.doesNotMatch(prefetched, /super-secret|\.env/);
+  assert.match(prefetched, /path="safe\.js" status="existing"/);
+});
+
+test('CLI 布尔参数的显式 false 解析为 false，不触发真值误判', () => {
+  const { flags } = parseCliArgs(['node', 'codex-worker', 'gate', '--no-verify=false', '--auto-archive=true'], {
+    booleanFlags: new Set(['no-verify', 'auto-archive']),
+  });
+  assert.equal(flags['no-verify'], false);
+  assert.equal(flags['auto-archive'], true);
 });
 
 test('Scope 上下文预取在安全边界内内联源码并在并行干跑注入，分级超时按角色生效', (context) => {
@@ -650,6 +680,93 @@ test('exec 通道识别 stderr 429，单次通知限流并返回 75', async (con
   assert.equal(result.exit_code, 75);
   assert.equal(result.rate_limit_notified, true);
   assert.equal(notifications, 1);
+});
+
+test('exec 通道成功完成后 stderr 的 429 重试提示不应改判为限流失败', async (context) => {
+  const root = makeTempDir('mhk-exec-quota-success-');
+  context.after(() => rmTempDir(root));
+  const mockBin = createMockCodexBin(root, `
+    process.stderr.write('stream warning: 429 Too many requests; retrying ' + String.fromCharCode(10));
+    console.log(JSON.stringify({ type: 'turn.started' }));
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '完成' } }));
+    console.log(JSON.stringify({ type: 'turn.completed', status: 'completed', usage: { input_tokens: 1, output_tokens: 1 } }));
+    process.exit(0);
+  `);
+  let notifications = 0;
+  const result = await runCodexStreaming(mockBin, [], {
+    cwd: root,
+    input: '',
+    runLogFile: path.join(root, 'quota-success.log'),
+    quiet: true,
+    onRateLimit: () => { notifications++; },
+  });
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.rate_limit_notified, false);
+  assert.equal(notifications, 0);
+});
+
+test('exec 通道只有明确成功完成事件时才忽略 stderr 429', async (context) => {
+  const root = makeTempDir('mhk-exec-quota-events-');
+  context.after(() => rmTempDir(root));
+  for (const [label, event] of [
+    ['thread-started', { type: 'thread.started' }],
+    ['turn-failed', { type: 'turn.failed', error: { code: 429 } }],
+    ['turn-completed-failed', { type: 'turn.completed', status: 'failed' }],
+  ]) {
+    const mockBin = createMockCodexBin(root, `
+      process.stderr.write('429 Too many requests\\n');
+      console.log(JSON.stringify(${JSON.stringify(event)}));
+      process.exit(0);
+    `);
+    const result = await runCodexStreaming(mockBin, [], {
+      cwd: root, input: '', runLogFile: path.join(root, `${label}.log`), quiet: true,
+    });
+    assert.equal(result.exit_code, 75, label);
+    assert.equal(result.rate_limit_notified, true, label);
+  }
+});
+
+test('gate 运行验证前写入本轮 inspect 快照，供 run-verify 自动收窄 changed-files', () => {
+  const root = makeTempDir('mhk-verify-inspect-');
+  try {
+    const controlDir = path.join(root, 'control');
+    const ws = path.join(root, 'ws');
+    const env = { GEMPIE_HOME: controlDir };
+    writeFile(path.join(ws, 'app.js'), 'export const value = 1;\n');
+    writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'verify-inspect', scripts: { test: 'node -e "process.exit(0)"' } }));
+    const init = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--scope', 'app.js'], { env }).stdout);
+    runNode(HANDOFF, ['status', '--task', init.task_id, '--phase', 'EXEC'], { env });
+    writeFile(path.join(ws, 'app.js'), 'export const value = 2;\n');
+    const gate = runNode(WORKER, ['gate', '--task', init.task_id, '--no-judge'], { env });
+    assert.equal(gate.status, 0, gate.stdout || gate.stderr);
+    const state = JSON.parse(fs.readFileSync(init.state_path, 'utf8'));
+    const inspectPath = path.join(controlDir, 'runtime', 'logs', `${init.task_id}-attempt-${state.attempt}-inspect.json`);
+    assert.equal(fs.existsSync(inspectPath), true);
+    const inspect = JSON.parse(fs.readFileSync(inspectPath, 'utf8'));
+    assert.ok(inspect.changes_since_baseline.modified.includes('app.js'));
+  } finally {
+    rmTempDir(root);
+  }
+});
+
+test('precheck 缺少验证日志时给出可执行的 --task 命令，不再提示不存在的 --out', () => {
+  const root = makeTempDir('mhk-precheck-hint-');
+  try {
+    const ws = path.join(root, 'ws');
+    const env = { GEMPIE_HOME: path.join(root, 'control') };
+    writeFile(path.join(ws, 'app.js'), 'export const value = 1;\n');
+    const init = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--scope', 'app.js'], { env }).stdout);
+    runNode(HANDOFF, ['status', '--task', init.task_id, '--phase', 'EXEC'], { env });
+    const precheck = runNode(WORKER, ['precheck', '--task', init.task_id], { env });
+    assert.equal(precheck.status, 2);
+    const output = JSON.parse(precheck.stdout);
+    const issue = output.blocking_issues.find((item) => item.code === 'MISSING_VERIFY_LOG');
+    assert.ok(issue);
+    assert.match(issue.hint, new RegExp(`--task ["']?${init.task_id}`));
+    assert.doesNotMatch(issue.hint, /--out/);
+  } finally {
+    rmTempDir(root);
+  }
 });
 
 test('exec 通道的无效 stderr 不刷新停滞时钟，且 watchdog 使用注入时钟', async (context) => {

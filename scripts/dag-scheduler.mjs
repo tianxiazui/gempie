@@ -18,6 +18,7 @@ import {
   isExistingFile,
   isLunaModel,
   normalizeRelPath,
+  normalizeWorkspaceScopeEntry,
   readUtf8,
   writeUtf8,
 } from './harness-lib.mjs';
@@ -292,6 +293,21 @@ export function normalizeDagNodes(dag = {}, fallbackSpecs = [], defaultAgent = '
     prevIds = curIds;
   }
   return nodes;
+}
+
+export function normalizeDagScopeEntries(entries, workspaceDir) {
+  const raw = Array.isArray(entries) ? entries : [];
+  const seen = new Set();
+  const normalized = [];
+  for (const entry of raw) {
+    const value = normalizeWorkspaceScopeEntry(entry, workspaceDir);
+    if (!value) invalidPlan(`节点 Scope 超出工作区: ${entry}`, 'OUT_OF_SCOPE_SCOPE_ENTRY');
+    const key = process.platform === 'win32' ? value.toLowerCase() : value;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push(value);
+  }
+  return normalized;
 }
 
 export function validateWorkerPlans(nodes, allowOverlap = false) {
@@ -813,8 +829,16 @@ export async function runPipelineCore({
     const specFile = path.resolve(node.spec);
     if (!isExistingFile(specFile)) invalidPlan(`切片不存在: ${specFile}`, 'SPEC_FILE_NOT_FOUND');
     const label = `W${index + 1}`;
-    const worker = resolveWorkerFn({ ...node, label, specFile, attempt: task.attempt + 1 });
-    const scope = node.scope.length ? node.scope : worker.scope_entries;
+    const explicitScope = node.scope.length ? normalizeDagScopeEntries(node.scope, task.workspace) : [];
+    const worker = resolveWorkerFn({
+      ...node,
+      label,
+      specFile,
+      attempt: task.attempt + 1,
+      ...(explicitScope.length ? { scope_entries: explicitScope } : {}),
+    });
+    const rawScope = explicitScope.length ? explicitScope : worker.scope_entries;
+    const scope = rawScope || [];
     if (!scope.length && worker.logical_sandbox !== 'read-only') invalidPlan(`可写节点 ${node.id} 缺少 Scope。`, 'SCOPE_EMPTY');
     return { ...worker, label, id: node.id, deps: node.deps, channel: node.channel, scope_entries: scope };
   });
@@ -832,7 +856,13 @@ export async function runPipelineCore({
     workspace: task?.workspace,
   });
   async function beginAttempt() {
-    const statusRes = await updateTaskStatus({ task: task.task_id, phase: 'EXEC', 'inc-attempt': true });
+    const statusRes = await updateTaskStatus({
+      task: task.task_id,
+      phase: 'EXEC',
+      'inc-attempt': true,
+      'expected-phase': task.phase,
+      ...(task.execution_token ? { 'expected-token': task.execution_token } : {}),
+    });
     task = {
       ...task,
       execution_token: statusRes.execution_token,

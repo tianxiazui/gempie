@@ -118,7 +118,54 @@ function watchdogOptions(flags) {
   };
 }
 
-function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAttempt, codexHome, cfgTable, opts, actionName, tag }) {
+function parseCoarsePlanVerdict(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  let inFence = false;
+  const maxLines = Math.min(lines.length, 25);
+  for (let i = 0; i < maxLines; i++) {
+    const trimmed = lines[i].trim();
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = /^(?:[-*]\s+)?(?:\*\*)?(?:verdict|裁决)(?:\*\*)?\s*[:：]\s*(.+)$/i.exec(trimmed);
+    if (!match) continue;
+    const rawValue = match[1].replace(/^\*\*/, '').replace(/\*\*$/, '').trim();
+    const tokenMatch = /^(adopt|adapt|reject|ask)(?=$|[\s(（,，;；。.：:])/i.exec(rawValue);
+    if (tokenMatch) {
+      return { verdict: tokenMatch[1].toLowerCase(), raw: rawValue, line: i + 1 };
+    }
+  }
+  return null;
+}
+
+function loadCoarsePlanText(coarsePlanFile, { allowUnadopted = false } = {}) {
+  const file = String(coarsePlanFile || '').trim();
+  if (!file) return '';
+  const abs = path.resolve(file);
+  if (!isExistingFile(abs)) {
+    failCli('COARSE_PLAN_NOT_FOUND', `Gemini 一级粗拆文件不存在: ${file}`, {}, 2);
+  }
+  const text = readUtf8(abs);
+  if (text.length > 12000) {
+    failCli('COARSE_PLAN_TOO_LARGE', 'Gemini 一级粗拆文件超过 12000 字符，请先压缩粗拆内容后再派发。', { size: text.length }, 2);
+  }
+  if (!allowUnadopted) {
+    const decision = parseCoarsePlanVerdict(text);
+    if (decision && (decision.verdict === 'reject' || decision.verdict === 'ask')) {
+      failCli(
+        'COARSE_PLAN_NOT_ADOPTED',
+        `Gemini 一级粗拆前置证伪裁决为 "${decision.verdict}"（第 ${decision.line} 行），禁止进入施工派发；请向用户报告证伪结论或在确认方案后更新裁决。`,
+        { verdict: decision.verdict, line: decision.line, coarse_plan_file: abs },
+        2,
+      );
+    }
+  }
+  return text;
+}
+
+function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAttempt, codexHome, cfgTable, opts, actionName, tag, scopeEntriesOverride }) {
   const num = idx + 1;
   const label = `${tag.toUpperCase()}${num}`;
   const catalogSlugs = loadCatalogModelSlugs(codexHome);
@@ -161,7 +208,8 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
   const reviewMode = actionName === 'judge' && agentPreset?.name === 'code-reviewer'
     ? (opts.fastJudge ? '[本次评审模式：L1 快审]' : '[本次评审模式：L2 深度评审]')
     : '';
-  const scopeEntries = extractScopeEntries(specContent, workDir);
+  const hasScopeOverride = Array.isArray(scopeEntriesOverride) && scopeEntriesOverride.length > 0;
+  const scopeEntries = hasScopeOverride ? [...scopeEntriesOverride] : extractScopeEntries(specContent, workDir);
   const prefetch = !opts.rawSpec && wCfg.logicalSandbox !== 'read-only';
   const scopePrefetch = prefetch && !opts.deferPrefetch && scopeEntries.length > 0
     ? buildScopePrefetchContext(workDir, scopeEntries, { specText: specContent })
@@ -170,9 +218,12 @@ function buildWorkerPlanItem({ item, idx, specContent, workDir, baseName, nextAt
     failCli('COARSE_PLAN_TOO_LARGE', 'Gemini 一级粗拆文件超过 12000 字符，请先压缩粗拆内容后再派发。', { size: String(opts.coarsePlanText).length }, 2);
   }
   const coarsePlanHint = opts.coarsePlanText ? `\n[Gemini 一级粗拆]\n${String(opts.coarsePlanText)}\n[/Gemini 一级粗拆]` : '';
+  const scopeContract = hasScopeOverride
+    ? `\n[最终执行 Scope]\n${scopeEntries.map((entry) => `- ${entry}`).join('\n')}\n[/最终执行 Scope]`
+    : '';
   const promptInput = opts.rawSpec
-    ? `${specContent}${coarsePlanHint}`
-    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${gitHint}${windowsHint}${rgHint}${toolchainHintBlock}${pipelineHint}\n${specContent}${coarsePlanHint}${scopePrefetch ? `\n\n${scopePrefetch}` : ''}`;
+    ? `${specContent}${scopeContract}${coarsePlanHint}`
+    : `[工作目录: ${workDir}]\n${agentPreset?.developer_instructions ? `[角色: ${agentPreset.name}]\n` : ''}${gitHint}${windowsHint}${rgHint}${toolchainHintBlock}${pipelineHint}\n${specContent}${scopeContract}${coarsePlanHint}${scopePrefetch ? `\n\n${scopePrefetch}` : ''}`;
 
   return {
     id: label,
@@ -317,6 +368,11 @@ async function runVerifyChild(task, extraFlags = {}) {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'run-verify.mjs');
   const fallbackScript = path.join(CONTROL_ROOT, 'scripts', 'run-verify.mjs');
   const target = isExistingFile(script) ? script : fallbackScript;
+  const inspect = inspectTaskCore({ task: task.task_id });
+  if (inspect.ok && inspect.task?.attempt !== undefined) {
+    const inspectPath = path.join(LOGS_DIR, `${task.task_id}-attempt-${inspect.task.attempt}-inspect.json`);
+    writeJson(inspectPath, inspect);
+  }
   const args = [target, '--task', task.task_id];
   if (extraFlags.serial) args.push('--serial');
   if (extraFlags.full) args.push('--full');
@@ -374,11 +430,7 @@ async function executeAction(actionName, flags, boundTask = null) {
     return readUtf8(specFile);
   });
   const coarsePlanFile = String(flags['coarse-plan'] || '').trim();
-  const coarsePlanText = coarsePlanFile
-    ? (isExistingFile(path.resolve(coarsePlanFile))
-      ? readUtf8(path.resolve(coarsePlanFile))
-      : failCli('COARSE_PLAN_NOT_FOUND', `Gemini 一级粗拆文件不存在: ${coarsePlanFile}`, {}, 2))
-    : '';
+  const coarsePlanText = loadCoarsePlanText(coarsePlanFile, { allowUnadopted: actionName === 'research' });
 
   const tag = actionName === 'judge' ? 'j' : actionName === 'research' ? 'r' : 'w';
   const baseName = task && actionName !== 'judge' ? task.task_id : `${task?.task_id || actionName}-${formatCompactTimestamp()}-${process.pid}`;
@@ -826,9 +878,7 @@ async function cmdPipeline(flags) {
   const dag = flags.dag === undefined ? {} : typeof flags.dag === 'string' && readJsonSafe(path.resolve(flags.dag), null);
   if (!dag || typeof dag !== 'object' || Array.isArray(dag)) failCli('INVALID_DAG_FILE', '无法读取有效的 DAG 对象。', {}, 2);
   const coarsePlanFile = String(flags['coarse-plan'] || dag.coarse_plan_file || '').trim();
-  const coarsePlanText = coarsePlanFile
-    ? (isExistingFile(path.resolve(coarsePlanFile)) ? readUtf8(path.resolve(coarsePlanFile)) : failCli('COARSE_PLAN_NOT_FOUND', `Gemini 一级粗拆文件不存在: ${coarsePlanFile}`, {}, 2))
-    : '';
+  const coarsePlanText = loadCoarsePlanText(coarsePlanFile);
   if (!flags['dry-run']) {
     emitHarnessReport({
       phase: '一级粗拆交接',
@@ -880,7 +930,7 @@ async function cmdPipeline(flags) {
     concurrencyCfg: concCfg,
     codexBin,
     codexHome,
-    resolveWorkerFn: ({ label, agent, specFile, attempt }) => buildWorkerPlanItem({
+    resolveWorkerFn: ({ label, agent, specFile, attempt, scope_entries }) => buildWorkerPlanItem({
       item: { agentName: agent, specFile },
       idx: 0,
       specContent: readUtf8(specFile),
@@ -905,6 +955,7 @@ async function cmdPipeline(flags) {
       },
       actionName: 'parallel',
       tag: label.toLowerCase(),
+      scopeEntriesOverride: scope_entries,
     }),
     runVerifyFn: (t) => runVerifyChild(t, flags),
   });

@@ -53,6 +53,35 @@ test('Gemini 回报 Hook 仅在显式技能会话读取，并拒绝负游标', a
       env, input: JSON.stringify({ conversationId: 'filtered', lastUserInput: '/harness-auto 继续', cwd: root }), encoding: 'utf8',
     }));
     assert.match(filtered.injectSteps[0].systemMessage.systemMessage, /进展：进展/);
+    const quoted = JSON.parse(execFileSync(process.execPath, [hook], {
+      env, input: JSON.stringify({ conversationId: 'quoted', lastUserInput: '引用 /harness-auto 文档', cwd: root }), encoding: 'utf8',
+    }));
+    assert.deepEqual(quoted, { injectSteps: [], terminationBehavior: '' });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Gemini 回报游标按会话、工作区和任务隔离，连续任务不会互相跳过', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gempie-report-task-cursor-'));
+  try {
+    const env = { ...process.env, GEMPIE_HOME: root, CI: 'true', NO_COLOR: '1', PAGER: 'cat' };
+    const hook = path.resolve('assets/hooks/codex-report-inbox.js');
+    const live = path.join(root, 'runtime', 'reports', 'live');
+    fs.mkdirSync(live, { recursive: true });
+    fs.writeFileSync(path.join(live, 'codex-events.jsonl'), [
+      { task_id: 'task-a', workspace: root, message: 'REPORT_A' },
+      { task_id: 'task-b', workspace: root, message: 'REPORT_B' },
+    ].map((item) => JSON.stringify(item)).join('\n') + '\n');
+    const invoke = (taskId) => JSON.parse(execFileSync(process.execPath, [hook], {
+      env,
+      input: JSON.stringify({ conversationId: 'same-conversation', taskId, cwd: root, lastUserInput: '/harness-auto 继续' }),
+      encoding: 'utf8',
+    }));
+    const first = invoke('task-a');
+    const second = invoke('task-b');
+    assert.match(first.injectSteps[0].systemMessage.systemMessage, /REPORT_A/);
+    assert.match(second.injectSteps[0].systemMessage.systemMessage, /REPORT_B/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

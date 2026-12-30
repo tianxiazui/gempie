@@ -38,6 +38,19 @@ test('嵌套测试实际执行，失败传递至验证进程', (context) => {
   assert.match(JSON.parse(result.stdout).steps[0].diagnostic, /nested-failure/);
 });
 
+test('run-verify 限制单步输出大小并记录截断证据', (context) => {
+  const root = workspace(context);
+  writeFile(path.join(root, '.gempie-verify.json'), JSON.stringify({
+    serial: [{ name: 'large-output', cmd: process.execPath, args: ['-e', 'process.stdout.write("x".repeat(3 * 1024 * 1024))'] }],
+  }));
+  const log = path.join(root, 'verify.log');
+  const result = runNode(runner, ['--dir', root, '--log', log]);
+  assert.equal(result.status, 0, result.stdout || result.stderr);
+  const parsed = JSON.parse(result.stdout);
+  assert.equal(parsed.steps[0].output_truncated, true);
+  assert.match(fs.readFileSync(log, 'utf8'), /STEP_OUTPUT_TRUNCATED/);
+});
+
 test('覆盖模式优先报告实际执行的计划来源', (context) => {
   const root = workspace(context);
   const planPath = path.join(root, 'plan.md');

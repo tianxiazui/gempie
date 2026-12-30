@@ -80,6 +80,95 @@ test('handoff: init -> status(EXEC) -> verify -> judge -> archive 全链路与 d
   }
 });
 
+test('handoff: 归档重新读取锁内状态，打回后的任务不能被旧快照覆盖', () => {
+  const root = makeTempDir('mhk-handoff-archive-race-');
+  try {
+    const home = path.join(root, 'harness');
+    const ws = path.join(root, 'ws');
+    writeFile(path.join(ws, 'app.js'), 'const value = 1;\n');
+    writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'archive-race', scripts: { test: 'node -e "process.exit(0)"' } }));
+    const env = { GEMPIE_HOME: home };
+    const init = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws, '--scope', 'app.js'], { env }).stdout);
+    const execState = JSON.parse(runNode(HANDOFF, ['status', '--task', init.task_id, '--phase', 'EXEC'], { env }).stdout);
+    const verify = runNode(RUN_VERIFY, ['--task', init.task_id], { env });
+    assert.equal(verify.status, 0, `${verify.stdout}\n${verify.stderr}`);
+    const inspect = JSON.parse(runNode(HANDOFF, ['inspect', '--task', init.task_id], { env }).stdout);
+    writeFile(execState.judge_report_path, [
+      `Attempt-ID: ${execState.execution_token}`,
+      `Workspace-SHA256: ${inspect.workspace_revision}`,
+      '独立裁判结论: PASS',
+      '- 需求贴合与 Scope 纯净度: 5/5',
+      '- 边界与异常完备性: 5/5',
+      '- 架构契约一致性: 5/5',
+      '- 可运行证据完整度: 5/5',
+    ].join('\n'));
+    const rejected = runNode(HANDOFF, ['reject', '--task', init.task_id, '--reason', '补充实现'], { env });
+    assert.equal(rejected.status, 0, rejected.stdout || rejected.stderr);
+    const archived = runNode(HANDOFF, ['archive', '--task', init.task_id], { env });
+    assert.equal(archived.status, 2);
+    assert.equal(JSON.parse(archived.stdout).code, 'ARCHIVE_GATE_BLOCKED');
+    const state = JSON.parse(fs.readFileSync(init.state_path, 'utf8'));
+    assert.equal(state.phase, 'FIX_REQUIRED');
+    assert.equal(fs.existsSync(init.state_path), true);
+  } finally {
+    rmTempDir(root);
+  }
+});
+
+test('handoff: reject 按 --route 保存证据类打回，并拒绝无效路由', () => {
+  const root = makeTempDir('mhk-handoff-route-');
+  try {
+    const ws = path.join(root, 'ws');
+    const env = { GEMPIE_HOME: path.join(root, 'harness') };
+    writeFile(path.join(ws, 'app.js'), 'const value = 1;\n');
+    const init = JSON.parse(runNode(HANDOFF, ['init', '--dir', ws], { env }).stdout);
+    const rejected = runNode(HANDOFF, ['reject', '--task', init.task_id, '--route', 'EVIDENCE_ONLY', '--reason', '补充验证日志'], { env });
+    assert.equal(rejected.status, 0, rejected.stdout || rejected.stderr);
+    assert.equal(JSON.parse(rejected.stdout).route_decision, 'EVIDENCE_ONLY');
+    const invalid = runNode(HANDOFF, ['reject', '--task', init.task_id, '--route', 'UNKNOWN', '--reason', '无效路由'], { env });
+    assert.equal(invalid.status, 1);
+    assert.equal(JSON.parse(invalid.stdout).code, 'INVALID_ROUTE');
+  } finally {
+    rmTempDir(root);
+  }
+});
+
+test('handoff: 归档更新索引时保留其他活动工作区映射', () => {
+  const root = makeTempDir('mhk-handoff-index-');
+  try {
+    const home = path.join(root, 'harness');
+    const wsA = path.join(root, 'ws-a');
+    const wsB = path.join(root, 'ws-b');
+    const env = { GEMPIE_HOME: home };
+    for (const ws of [wsA, wsB]) {
+      writeFile(path.join(ws, 'app.js'), 'const value = 1;\n');
+      writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: path.basename(ws), scripts: { test: 'node -e "process.exit(0)"' } }));
+    }
+    const taskA = JSON.parse(runNode(HANDOFF, ['init', '--dir', wsA, '--scope', 'app.js'], { env }).stdout);
+    const execA = JSON.parse(runNode(HANDOFF, ['status', '--task', taskA.task_id, '--phase', 'EXEC'], { env }).stdout);
+    assert.equal(runNode(RUN_VERIFY, ['--task', taskA.task_id], { env }).status, 0);
+    const inspectA = JSON.parse(runNode(HANDOFF, ['inspect', '--task', taskA.task_id], { env }).stdout);
+    writeFile(execA.judge_report_path, [
+      `Attempt-ID: ${execA.execution_token}`,
+      `Workspace-SHA256: ${inspectA.workspace_revision}`,
+      '独立裁判结论: PASS',
+      '- 需求贴合与 Scope 纯净度: 5/5',
+      '- 边界与异常完备性: 5/5',
+      '- 架构契约一致性: 5/5',
+      '- 可运行证据完整度: 5/5',
+    ].join('\n'));
+    const taskB = JSON.parse(runNode(HANDOFF, ['init', '--dir', wsB, '--scope', 'app.js'], { env }).stdout);
+    const archived = runNode(HANDOFF, ['archive', '--task', taskA.task_id], { env });
+    assert.equal(archived.status, 0, archived.stdout || archived.stderr);
+    const indexPath = path.join(home, 'runtime', 'plans', 'handoff-index.json');
+    const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+    assert.equal(index.byWorkspace[taskB.workspace_key], taskB.task_id);
+    assert.equal(index.latestTaskId, taskB.task_id);
+  } finally {
+    rmTempDir(root);
+  }
+});
+
 test('handoff: Zero-Git 快照自动忽略工具链和缓存目录', () => {
   const root = makeTempDir('mhk-snapshot-');
   const home = path.join(root, 'harness');

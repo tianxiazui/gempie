@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 
 const DEFAULT_TIMEOUT_SEC = 300;
 const MAX_PARALLEL_CHECKS = 8;
+const MAX_STEP_OUTPUT_BYTES = 2 * 1024 * 1024;
 const ignoredDirs = new Set(['node_modules', 'dist', 'build', 'target', 'vendor', 'tests', 'test', 'fixtures', '__pycache__', 'assets', 'scripts', 'docs']);
 const manifests = ['package.json', 'go.mod', 'Cargo.toml', 'pyproject.toml', 'requirements.txt'];
 const webDirs = ['web', 'frontend', 'public', 'static'];
@@ -448,10 +449,33 @@ function runStepAsync(step, targetDir, timeoutSec = DEFAULT_TIMEOUT_SEC, signal)
     }
     const cleanup = () => { if (tempBuildDir) { const d = tempBuildDir; tempBuildDir = ''; try { fs.rmSync(d, { recursive: true, force: true }); } catch {} } };
     let child, timer, settled = false, timedOut = false, aborted = false, output = '';
+    let outputBytes = 0, outputTruncated = false;
+    const appendOutput = (chunk) => {
+      if (outputTruncated) return;
+      const text = String(chunk ?? '');
+      const bytes = Buffer.byteLength(text, 'utf8');
+      const remaining = MAX_STEP_OUTPUT_BYTES - outputBytes;
+      if (bytes <= remaining) {
+        output += text;
+        outputBytes += bytes;
+        return;
+      }
+      let clipped = text;
+      while (Buffer.byteLength(clipped, 'utf8') > Math.max(0, remaining)) {
+        const currentBytes = Buffer.byteLength(clipped, 'utf8');
+        const removeChars = Math.max(1, Math.ceil((currentBytes - remaining) / 2));
+        clipped = clipped.slice(0, Math.max(0, clipped.length - removeChars));
+      }
+      output += clipped;
+      output += '\n[VerifyGate] STEP_OUTPUT_TRUNCATED\n';
+      outputBytes = MAX_STEP_OUTPUT_BYTES;
+      outputTruncated = true;
+    };
     const finish = (code, extra = '') => {
       if (settled) return;
       settled = true; clearTimeout(timer); signal?.removeEventListener('abort', onAbort); cleanup();
-      resolve({ stage: step.stage, command: formatStepCmd(step), ...stepLocation(step, targetDir), exit_code: code, timed_out: timedOut, aborted, duration_ms: Date.now() - startedAt, output: `${output}${extra}` });
+      appendOutput(extra);
+      resolve({ stage: step.stage, command: formatStepCmd(step), ...stepLocation(step, targetDir), exit_code: code, timed_out: timedOut, aborted, duration_ms: Date.now() - startedAt, output, output_truncated: outputTruncated });
     };
     const finishChild = (code, extra = '') => {
       if (aborted) return finish(130, '\n[VerifyGate] FAIL-FAST ABORTED');
@@ -477,7 +501,7 @@ function runStepAsync(step, targetDir, timeoutSec = DEFAULT_TIMEOUT_SEC, signal)
     timer?.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (c) => { output += c; }); child.stderr.on('data', (c) => { output += c; });
+    child.stdout.on('data', appendOutput); child.stderr.on('data', appendOutput);
     child.on('error', (e) => finishChild(1, e.message));
     child.on('close', (code) => finishChild(code));
   });
@@ -499,6 +523,7 @@ function writeVerifyLog(logPath, targetDir, mode, results, plan) {
     if (r.cwd) lines.push(`Cwd: ${r.cwd}`);
     if (r.skipped) lines.push(`Skipped: ${r.skip_reason || 'not configured'}`);
     if (r.output) lines.push(`  ${r.output.replace(/\r\n|[\r\n]/g, '$&  ')}`);
+    if (r.output_truncated) lines.push('Output: truncated at 2097152 bytes');
     lines.push(`ExitCode: ${r.exit_code}`, '');
   }
   const tmp = `${logPath}.${randomUUID()}.tmp`;
@@ -606,7 +631,7 @@ async function main() {
   const allOk = results.every((r) => r.exit_code === 0);
   process.stdout.write(JSON.stringify({
     ok: allOk, target_dir: targetDir, mode, plan_mode: plan.plan_mode, contract_source: plan.contract_source, plan_merged_count: plan.plan_merged_count, skipped_stacks: plan.skipped_stacks, timeout_sec: timeoutSec, log_file: logPath || null,
-    steps: results.map((r) => ({ stage: r.stage, command: r.command, ...(r.cwd ? { cwd: r.cwd } : {}), ...(r.incremental_go_packages ? { incremental_go_packages: r.incremental_go_packages } : {}), exit_code: r.exit_code, timed_out: Boolean(r.timed_out), ...(r.aborted ? { aborted: true } : {}), ...(r.exit_code !== 0 && !r.aborted ? { diagnostic: r.output?.trim().slice(-4096) || '' } : {}), duration_ms: r.duration_ms, skipped: Boolean(r.skipped), ...(r.skip_reason ? { skip_reason: r.skip_reason } : {}) })),
+    steps: results.map((r) => ({ stage: r.stage, command: r.command, ...(r.cwd ? { cwd: r.cwd } : {}), ...(r.incremental_go_packages ? { incremental_go_packages: r.incremental_go_packages } : {}), exit_code: r.exit_code, timed_out: Boolean(r.timed_out), ...(r.aborted ? { aborted: true } : {}), ...(r.output_truncated ? { output_truncated: true } : {}), ...(r.exit_code !== 0 && !r.aborted ? { diagnostic: r.output?.trim().slice(-4096) || '' } : {}), duration_ms: r.duration_ms, skipped: Boolean(r.skipped), ...(r.skip_reason ? { skip_reason: r.skip_reason } : {}) })),
   }, null, 2) + '\n');
   process.exitCode = allOk ? 0 : results.some((r) => Boolean(r.timed_out)) ? 124 : 1;
 }

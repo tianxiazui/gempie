@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveConcurrencyConfig } from '../scripts/harness-lib.mjs';
-import { AimdConcurrencyLimiter, PathLeaseTable, commitHardlinkOverlay, createHardlinkOverlay, normalizeDagNodes, runDagNodes } from '../scripts/dag-scheduler.mjs';
+import { AimdConcurrencyLimiter, PathLeaseTable, commitHardlinkOverlay, createHardlinkOverlay, normalizeDagNodes, normalizeDagScopeEntries, runDagNodes } from '../scripts/dag-scheduler.mjs';
 import { runAppServerWorker } from '../scripts/worker-runtime.mjs';
 import { makeTempDir, rmTempDir, startLocalWsRpcServer, writeFile } from './helpers/fixture.mjs';
 
@@ -115,6 +115,35 @@ test('PathLeaseTable: 读共享并发，互不重叠写并发，重叠写串行�
     rel();
   }));
   assert.equal(maxSameOverlap, 1, '同路径写必须严格互斥');
+});
+
+test('DAG 节点 Scope 归一化绝对路径并拒绝工作区外路径', () => {
+  const root = makeTempDir('mhk-dag-scope-normalize-');
+  try {
+    const absolute = path.join(root, 'src', 'a.js');
+    assert.deepEqual(normalizeDagScopeEntries([absolute, 'src/./a.js'], root), ['src/a.js']);
+    assert.throws(() => normalizeDagScopeEntries(['../outside.js'], root), { workflowCode: 'OUT_OF_SCOPE_SCOPE_ENTRY' });
+  } finally {
+    rmTempDir(root);
+  }
+});
+
+test('DAG Scope 归一化后绝对路径与相对路径获得同一写租约', async () => {
+  const root = makeTempDir('mhk-dag-scope-lease-');
+  try {
+    const absolute = path.join(root, 'src', 'a.js');
+    const [left, right] = [absolute, 'src/a.js'].map((entry) => normalizeDagScopeEntries([entry], root));
+    const table = new PathLeaseTable();
+    const release = await table.acquire(left, 'write');
+    const second = await Promise.race([
+      table.acquire(right, 'write').then(() => 'granted'),
+      new Promise((resolve) => setTimeout(() => resolve('blocked'), 80)),
+    ]);
+    release();
+    assert.equal(second, 'blocked');
+  } finally {
+    rmTempDir(root);
+  }
 });
 
 test('独立工作副本对重复路径只提交一次，并拒绝覆盖并发修改', (context) => {

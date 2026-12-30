@@ -14,6 +14,7 @@ import {
   getHarnessPaths,
   isExistingFile,
   isLunaModel,
+  isSensitiveReviewPath,
   normalizeDirKey,
   normalizeRelPath,
   parseCodexAgentToml,
@@ -551,6 +552,7 @@ export function buildScopePrefetchContext(workDir, allowedScope = [], {
     if (/[*?[\]]/.test(entry) || entry.endsWith('/') || entry.endsWith('\\')) return '';
     let resolved;
     try { resolved = safeResolveInWorkspace(workDir, entry); } catch { return ''; }
+    if (isSensitiveReviewPath(resolved.rel)) continue;
     const dedupeKey = normalizeDirKey(resolved.abs);
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -1287,7 +1289,11 @@ export async function runCodexStreaming(codexBin, args, {
     let toolCalls = 0;
     let hasFileChange = false;
     let rateLimitNotified = false;
+    let quotaDetected = false;
     let quotaMessage = '';
+    let completionEventSeen = false;
+    let completionSucceeded = false;
+    let stdoutEventSeen = false;
     const toolStarts = new Map();
     const toolIntervals = [];
 
@@ -1347,6 +1353,7 @@ export async function runCodexStreaming(codexBin, args, {
       if (!t.startsWith('{')) return;
       try {
         const ev = JSON.parse(t);
+        stdoutEventSeen = true;
         const eventType = String(ev.type || '');
         const isProgress = eventType === 'thread.started'
           || eventType === 'turn.started'
@@ -1359,10 +1366,7 @@ export async function runCodexStreaming(codexBin, args, {
         const errorMessage = ev.error?.message || ev.message || '';
         if (isQuotaOrRateLimitError(errorInfo, errorMessage)) {
           quotaMessage = errorMessage || String(errorInfo);
-          if (!rateLimitNotified) {
-            rateLimitNotified = true;
-            onRateLimit?.();
-          }
+          quotaDetected = true;
         }
         if (isProgress) {
           lastEventAt = nowFn();
@@ -1371,7 +1375,11 @@ export async function runCodexStreaming(codexBin, args, {
         }
         if (ev.type === 'thread.started' && ev.thread_id) sessionId = ev.thread_id;
         if (ev.type === 'turn.started') requests++;
-        if (ev.type === 'turn.completed' && ev.usage) { firstTokenSeen = true; addUsage(usage, ev.usage); }
+        if (ev.type === 'turn.completed') {
+          completionEventSeen = true;
+          completionSucceeded = ev.status !== 'failed';
+          if (ev.usage) { firstTokenSeen = true; addUsage(usage, ev.usage); }
+        }
         if (ev.type === 'item.started' && TOOL_ITEM_TYPES.has(ev.item?.type)) {
           commands.started(ev.item.type);
           toolStarts.set(ev.item.id ?? ev.item.type, lastEventAt);
@@ -1405,18 +1413,22 @@ export async function runCodexStreaming(codexBin, args, {
       const text = String(chunk);
       if (isQuotaOrRateLimitError('', text)) {
         quotaMessage = text.trim();
-        if (!rateLimitNotified) {
-          rateLimitNotified = true;
-          onRateLimit?.();
-        }
+        quotaDetected = true;
       }
     });
     child.on('error', () => finish(1));
     child.on('close', (code) => {
-      const tail = buf + decoder.end();
-      if (tail.trim()) onLine(tail);
-      if (rateLimitNotified && !lastMsg) lastMsg = `[CODEX_INFRA_QUOTA] ${quotaMessage || 'rate limit'}`;
-      finish(rateLimitNotified ? 75 : code);
+      setImmediate(() => {
+        const tail = buf + decoder.end();
+        if (tail.trim()) onLine(tail);
+        const successfulCompletion = code === 0 && completionSucceeded;
+        if (quotaDetected && !successfulCompletion) {
+          rateLimitNotified = true;
+          onRateLimit?.();
+        }
+        if (rateLimitNotified && !lastMsg) lastMsg = `[CODEX_INFRA_QUOTA] ${quotaMessage || 'rate limit'}`;
+        finish(rateLimitNotified ? 75 : code);
+      });
     });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
@@ -1424,12 +1436,21 @@ export async function runCodexStreaming(codexBin, args, {
 }
 
 export function selectExecutionChannel({ channel = 'auto', codexInfo = null } = {}) {
-  if (channel === 'exec' || channel === 'app-server') return channel;
+  const hasNativeWebSocket = typeof globalThis.WebSocket === 'function';
+  if (channel === 'exec') return channel;
+  if (channel === 'app-server') {
+    if (!hasNativeWebSocket) {
+      throw Object.assign(new Error('app-server 通道需要 Node.js 原生 WebSocket，请使用支持 WebSocket 的 Node.js 版本或启动参数。'), {
+        workflowCode: 'WEBSOCKET_UNAVAILABLE',
+      });
+    }
+    return channel;
+  }
   if (channel && channel !== 'auto') {
     throw Object.assign(new Error(`不支持的执行通道: ${channel}。可选: auto | app-server | exec`), {
       workflowCode: 'INVALID_CHANNEL',
     });
   }
   if (codexInfo?.is_override) return 'exec';
-  return 'app-server';
+  return hasNativeWebSocket ? 'app-server' : 'exec';
 }
